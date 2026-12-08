@@ -30,7 +30,7 @@ int progress_events_next(long long *cursor, char *json, size_t capacity) {
 #define PE_CHUNK (4u << 20)
 #define PE_MAX_SCAN ((uint64_t)12 << 30)
 
-extern void runtime_guest_regions(uintptr_t *heap_base, uint64_t *heap_bytes, uintptr_t *alias_base, uint64_t *alias_size_out);
+extern void runtime_guest_regions(uint64_t base[3], uint64_t size[3]);
 
 typedef struct { long long seq, t; char json[256]; } PeEvent;
 static PeEvent pe_ring[PE_RING];
@@ -153,7 +153,7 @@ static PeArray locate_guid_array(const unsigned long long *guids, int count) {
     memcpy(needle + 8, &guids[middle + 1], 8);
     uintptr_t heap = 0, alias = 0;
     uint64_t heap_size = 0, alias_size = 0;
-    runtime_guest_regions(&heap, &heap_size, &alias, &alias_size);
+    { uint64_t gb[3], gs[3]; runtime_guest_regions(gb, gs); heap = (uintptr_t)gb[0]; heap_size = gs[0]; alias = (uintptr_t)gb[1]; alias_size = gs[1]; }
     uintptr_t regions[2] = {heap, alias};
     uint64_t sizes[2] = {heap_size, alias_size};
     unsigned char *buffer = malloc(PE_CHUNK);

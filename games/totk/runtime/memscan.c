@@ -282,7 +282,7 @@ static void scan_buffer(const unsigned char *buffer, size_t length, uintptr_t ba
     }
 }
 
-extern void runtime_guest_regions(uintptr_t *heap_base, uint64_t *heap_bytes, uintptr_t *alias_base, uint64_t *alias_size_out);
+extern void runtime_guest_regions(uint64_t base[3], uint64_t size[3]);
 
 static uint64_t ms_scan_range(const char *label, uintptr_t base, uint64_t size) {
     if (!base || !size) return 0;
@@ -316,7 +316,7 @@ static void scan_memory(void) {
     ms_target_hash_hit_count = 0;
     uintptr_t heap = 0, alias = 0;
     uint64_t heap_size = 0, alias_size = 0;
-    runtime_guest_regions(&heap, &heap_size, &alias, &alias_size);
+    { uint64_t gb[3], gs[3]; runtime_guest_regions(gb, gs); heap = (uintptr_t)gb[0]; heap_size = gs[0]; alias = (uintptr_t)gb[1]; alias_size = gs[1]; }
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
     uint64_t scanned = 0;
@@ -650,7 +650,7 @@ static uint64_t pd_page_count(void) {
 }
 
 static int pd_dump_before(void) {
-    runtime_guest_regions(&pd_regions[0], &pd_sizes[0], &pd_regions[1], &pd_sizes[1]);
+    { uint64_t gb[3], gs[3]; runtime_guest_regions(gb, gs); pd_regions[0] = (uintptr_t)gb[0]; pd_sizes[0] = gs[0]; pd_regions[1] = (uintptr_t)gb[1]; pd_sizes[1] = gs[1]; }
     pd_region_count = 2;
     pd_pages = (uint32_t)pd_page_count();
     pd_before = calloc(pd_pages, 8);
@@ -799,7 +799,7 @@ static void vs_search(void) {
     if (vs_count < 3) { ms_log("valuesearch: need >=3 id:hex pairs"); return; }
     uintptr_t heap = 0, alias = 0;
     uint64_t heap_size = 0, alias_size = 0;
-    runtime_guest_regions(&heap, &heap_size, &alias, &alias_size);
+    { uint64_t gb[3], gs[3]; runtime_guest_regions(gb, gs); heap = (uintptr_t)gb[0]; heap_size = gs[0]; alias = (uintptr_t)gb[1]; alias_size = gs[1]; }
     uintptr_t regions[2] = {heap, alias};
     uint64_t sizes[2] = {heap_size, alias_size};
     unsigned anchor_id = vs_ids[0], anchor_expect = vs_expect[0];

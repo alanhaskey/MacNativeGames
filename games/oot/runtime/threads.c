@@ -82,7 +82,7 @@ typedef struct thr {
     uint64_t core_held_prev, core_wait_prev, core_nwait_prev, cpu_prev_ns;   // the same, and the host thread's CPU time, at the last table
     volatile uintptr_t *hle_slot;   // TOTK: this thread's host-stack TSD slot (0 while it runs a host function), read by core waiters (totk_kick)
     volatile uint16_t *tlr16;       // TOTK: its ThreadLocalRegion (+0x100 disable_count, +0x102 interrupt_flag)
-    uint64_t ap_sig_ns;             // TOTK: when a core waiter last signalled it
+    uint64_t ap_sig_ns;             // TOTK/OOT: when an unhandled preemption signal was sent (0 once handled)
 #ifdef GAME_BOTW
     uint64_t cwait_ns;            // when it last queued for a virtual core (starvation rule, core_beats)
     uint64_t protect_until;       // given a core by the starvation rule: no priority preemption before this
@@ -421,41 +421,60 @@ static void wake_queue(thr_t *t) {
 }
 #endif
 void runtime_describe_address(uint64_t a, char *out, size_t n);
-#define CORE_DIAG_NS 4000000L
+/* TOTK_CORE_DIAG: a wait for a virtual core this long gets one report of the core owners. TOTK_CORE_DIAG_MS sets it
+   (default 4 ms; 2026-11-17 OOT: 30 finds the in-world waits of 150-300 ms a frame, which the 400 reports at 4 ms were
+   spent on before the world). */
+static long core_diag_ns(void) { static long v; if (!v) { const char *e = getenv("TOTK_CORE_DIAG_MS"); long ms = e && *e ? atol(e) : 4; v = (ms < 1 ? 1 : ms) * 1000000L; } return v; }
+#define CORE_DIAG_NS ((uint64_t)core_diag_ns())
 static int core_diag_on(void) { return dm_core_diag_enabled(); }
 static int g_core_reports;
+void runtime_hle_describe(unsigned i, char *out, size_t n);   // hle_stack.c (a weak fallback below)
 /* Enter/return holding G. Snapshot retained Mach ports, then drop G before suspending or formatting:
    an owner may be in host code holding an allocator/dyld lock, or may next need the scheduler lock. */
 static void core_wait_report(thr_t *w, uint64_t since) {
     if (g_core_reports++ >= 400) return;
-    struct { mach_port_t port; uint32_t handle; int prio; uint64_t mask, held; int svc; } owners[NCORE] = {0};
+    struct { mach_port_t port; uint32_t handle; int prio; uint64_t mask, held; int svc, hle; } owners[NCORE] = {0};
     uint64_t now = now_ns(), mask = w->mask; uint32_t handle = w->handle; int prio = w->prio;
     for (int i=0;i<NCORE;i++) {
         thr_t *o = g_core_owner[i]; if (!o) continue;
         owners[i].handle=o->handle; owners[i].prio=o->prio; owners[i].mask=o->mask;
         owners[i].held=o->core_since ? now-o->core_since : 0; owners[i].svc=o->last_svc;
+        owners[i].hle=o->last_hle;   // with "hletrace 1": the host function it called last (2026-11-17: an owner waited in a host lock, its name not on the stack)
         if (o->mport && mach_port_mod_refs(mach_task_self(), o->mport, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS) owners[i].port=o->mport;
     }
     pthread_mutex_unlock(&G);
-    char pc[NCORE][96], lr[NCORE][96];
+    char pc[NCORE][96], lr[NCORE][96], up[NCORE][640];
     for (int i=0;i<NCORE;i++) {
-        strcpy(pc[i], "?"); strcpy(lr[i], "?"); mach_port_t port=owners[i].port;
+        strcpy(pc[i], "?"); strcpy(lr[i], "?"); up[i][0]=0; mach_port_t port=owners[i].port;
         if (!port) continue;
         arm_thread_state64_t state; mach_msg_type_number_t count=ARM_THREAD_STATE64_COUNT; int ok=0;
+        uint64_t calls[8]; int ncalls=0;
         if (thread_suspend(port)==KERN_SUCCESS) {
             ok=thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&state, &count)==KERN_SUCCESS;
+            /* Further callers along the frame pointers (2026-11-17: owners waited 30-41 ms in a host mutex, and pc / lr
+               named only the pthread functions). Read with vm_read_overwrite: a bad frame fails, it does not fault. */
+            for (uint64_t fp = ok ? arm_thread_state64_get_fp(state) : 0; fp && !(fp & 7) && ncalls < 8; ) {
+                uint64_t fr[2]; vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof fr, (vm_address_t)(uintptr_t)fr, &got) != KERN_SUCCESS || got != sizeof fr) break;
+                if (fr[1]) calls[ncalls++] = fr[1] & 0x0000ffffffffffffull;
+                if (fr[0] <= fp || fr[0] - fp > (1u << 20)) break;
+                fp = fr[0];
+            }
             thread_resume(port);
         }
         mach_port_deallocate(mach_task_self(), port);
         if (ok) { runtime_describe_address(arm_thread_state64_get_pc(state), pc[i], sizeof pc[i]);
-                  runtime_describe_address(arm_thread_state64_get_lr(state), lr[i], sizeof lr[i]); }
+                  runtime_describe_address(arm_thread_state64_get_lr(state), lr[i], sizeof lr[i]);
+                  size_t o=0; for (int k=1;k<ncalls && o<sizeof up[i]-100;k++) { char d[96]; runtime_describe_address(calls[k], d, sizeof d); o+=(size_t)snprintf(up[i]+o, sizeof up[i]-o, " <- %s", d); } }
     }
-    fprintf(stderr, "[core-wait] thread %#x (priority %d, mask %#llx) waited %.1f ms:", handle, prio, (unsigned long long)mask, (now-since)/1e6);
+    uint64_t dm_nvn_frame_count(void);
+    fprintf(stderr, "[core-wait] frame %llu thread %#x (priority %d, mask %#llx) waited %.1f ms:", (unsigned long long)dm_nvn_frame_count(), handle, prio, (unsigned long long)mask, (now-since)/1e6);
     for (int i=0;i<NCORE;i++) {
         if (!owners[i].handle) { fprintf(stderr, " core %d free;", i); continue; }
-        fprintf(stderr, " core %d%s: %#x (priority %d, mask %#llx, held %.1f ms, last svc %#x) at %s <- %s;", i,
+        char hle[160] = ""; if (owners[i].hle) { char nm[140]; runtime_hle_describe((unsigned)owners[i].hle - 1, nm, sizeof nm); snprintf(hle, sizeof hle, ", last host call %s", nm); }
+        fprintf(stderr, " core %d%s: %#x (priority %d, mask %#llx, held %.1f ms, last svc %#x%s) at %s <- %s%s;", i,
             (mask>>i&1) ? "" : " (not in mask)", owners[i].handle, owners[i].prio, (unsigned long long)owners[i].mask,
-            owners[i].held/1e6, owners[i].svc, pc[i], lr[i]);
+            owners[i].held/1e6, owners[i].svc, hle, pc[i], lr[i], up[i]);
     }
     fputc('\n',stderr);
     pthread_mutex_lock(&G);
@@ -505,11 +524,15 @@ static int totk_should_yield(const thr_t *t) {   // holding G: does a better wai
     for (const thr_t *w = g_core_wait; w; w = w->cnext) if (core_allowed(w, t->cur_core) && eff_prio(w) < op) return 1;
     return 0;
 }
-/* The owner's state is read before it is signalled (: 35% of 2 million signals reached an owner in a host
-   function and changed nothing): in a host function (its host-stack slot is 0) it gives the core up at its next SVC
-   anyway, so it is only marked; with preemption disabled (disable_count) the interrupt flag is set for it, as the
-   kernel does, and the switch comes at its SVC 0x36. Only an owner in game code is signalled, and the same owner again
-   at most every AP_RESIGNAL_NS. The handler still checks both itself (the owner may have moved meanwhile). */
+/* The owner's state is read before it is signalled (35% of 2 million signals reached an owner in a host
+   function and changed nothing): in a host function (its host-stack slot is 0) it gives the core up on SVC
+   exit / at its next SVC anyway, so it is only marked; with preemption disabled (disable_count) the interrupt
+   flag is set for it, as the kernel does, and the switch comes at its SVC 0x36. Only an owner in game code
+   without an unhandled signal already in flight is signalled: ap_sig_ns is set before pthread_kill and cleared
+   on entry to totk_preempt_signal (matching BotW's core_kick / preempt_signal, so rapid bursts on the same
+   core are not locked out for AP_RESIGNAL_NS after a handled preemption); AP_RESIGNAL_NS is only a safety-net
+   re-signal timeout if a signal stays unhandled. The handler still checks both itself (the owner may have moved
+   meanwhile). */
 #define AP_RESIGNAL_NS 2000000ull
 static uint64_t g_ap_skip_host, g_ap_skip_disabled, g_ap_skip_recent;
 static void totk_note_self(thr_t *t) {   // the calling thread, once its slots are set (guest_thread_init): for totk_kick
@@ -527,17 +550,21 @@ static int totk_kick(thr_t *t) {   // holding G, t waiting: mark (and signal) th
         __atomic_store_n(&o->preempt, 1, __ATOMIC_RELEASE); n++;
         if (!totk_ap_on()) continue;
         volatile uintptr_t *slot = __atomic_load_n(&o->hle_slot, __ATOMIC_ACQUIRE);
-        if (slot && !*slot) { g_ap_skip_host++; continue; }   // in a host function: marked, it yields at its next SVC
+        if (slot && !*slot) { g_ap_skip_host++; continue; }   // in a host function: marked, it yields on SVC exit / next SVC
         if (slot && o->tlr16 && o->tlr16[0x100 / 2]) { o->tlr16[0x102 / 2] = 1; g_ap_skip_disabled++; continue; }   // preemption disabled: SVC 0x36 switches
         if (!now) now = now_ns();
-        if (o->ap_sig_ns && now - o->ap_sig_ns < AP_RESIGNAL_NS) { g_ap_skip_recent++; continue; }
-        if (!pthread_kill(o->pt, SIGUSR2)) { g_ap_kicks++; o->ap_sig_ns = now; }
+        uint64_t sent = __atomic_load_n(&o->ap_sig_ns, __ATOMIC_ACQUIRE);
+        if (sent && now - sent < AP_RESIGNAL_NS) { g_ap_skip_recent++; continue; }
+        __atomic_store_n(&o->ap_sig_ns, now, __ATOMIC_RELEASE);
+        if (!pthread_kill(o->pt, SIGUSR2)) g_ap_kicks++;
+        else __atomic_store_n(&o->ap_sig_ns, 0, __ATOMIC_RELEASE);
     }
     return n;
 }
 static void totk_preempt_signal(int sig, siginfo_t *si, void *context) {
     (void)sig; (void)si;
     thr_t *t = me_or_null();
+    if (t) __atomic_store_n(&t->ap_sig_ns, 0, __ATOMIC_RELEASE);   // handled: totk_kick may signal it again
     if (!t || !__atomic_load_n(&t->preempt, __ATOMIC_ACQUIRE) || t->cur_core < 0) return;
     uint64_t pc = (uint64_t)((ucontext_t *)context)->uc_mcontext->__ss.__pc;
     uintptr_t tp; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp));
@@ -654,7 +681,7 @@ void runtime_spin_wait(unsigned module, uint64_t head) {
     sw_last = now_ns();
 }
 uint64_t runtime_spin_passes(void) { return atomic_load_explicit(&g_spin_passes, memory_order_relaxed); }
-// Preemption point at SVC entry: a higher-priority thread waits for this core.
+// Preemption point at SVC entry and exit: a higher-priority thread waits for this core.
 void runtime_core_checkpoint(void) {
     thr_t *t = me_or_null();
 #ifdef GAME_BOTW
@@ -669,9 +696,13 @@ void runtime_core_checkpoint(void) {
     return;
 #else
     if (t && !t->hle_slot) totk_note_self(t);   // once, at its first SVC (its slots are set by then)
+    if (!t || !__atomic_load_n(&t->preempt, __ATOMIC_ACQUIRE)) return;
+    if (t->tlr16 && t->tlr16[0x100 / 2]) { t->tlr16[0x102 / 2] = 1; return; }   // preemption disabled: SVC 0x36 switches
+    pthread_mutex_lock(&G);
+    if (t->cur_core >= 0 && (!totk_ap_on() || totk_should_yield(t))) { core_put(t); core_take(t); }
+    else t->preempt = 0;
+    pthread_mutex_unlock(&G);
 #endif
-    if (!t || !t->preempt) return;
-    pthread_mutex_lock(&G); t->preempt = 0; core_put(t); core_take(t); pthread_mutex_unlock(&G);
 }
 int runtime_current_core(void) { thr_t *t = me_or_null(); return t ? (t->cur_core >= 0 ? t->cur_core : t->core) : -1; }
 
@@ -921,7 +952,7 @@ static void core_table(void) {
     { uint64_t sp = atomic_load_explicit(&g_spin_passes, memory_order_relaxed); if (sp) fprintf(stderr, "[core-table] spin-wait gate passes so far: %llu, core hand-offs %llu%s\n", (unsigned long long)sp, (unsigned long long)atomic_load_explicit(&g_spin_handoffs, memory_order_relaxed), spin_on() ? "" : " (TOTK_SPIN=0: the core is kept)"); }
 #ifndef GAME_BOTW
     if (ap_on) fprintf(stderr,"[core-table] asynchronous preemption so far: %llu signals, %llu cores given up in the handler, %llu refused (host code), "
-                       "%llu deferred to SVC 0x36; not signalled: %llu in a host function, %llu with preemption disabled, %llu signalled < 2 ms ago\n",
+                       "%llu deferred to SVC 0x36; not signalled: %llu in a host function, %llu with preemption disabled, %llu signal pending\n",
                        (unsigned long long)ap[0],(unsigned long long)ap[1],(unsigned long long)ap[2],(unsigned long long)ap[3],
                        (unsigned long long)ap[4],(unsigned long long)ap[5],(unsigned long long)ap[6]);
 #endif
@@ -1037,14 +1068,29 @@ static void se_unbind(uint32_t wh) {   // 调用方持 G | Caller holds G
    Off by default: on the Mac at about 100 fps (1.2.1 field save, 300 s each) it saved 3% CPU (708 -> 685 s) but frames
    dropped steadily, 10-15 per 300 instead of 0-3. TOTK_YIELD_BACKOFF=on turns it on (250:2000); =<cap µs>[:<start µs>]
    sets the cap and the start. Returns the sleep for a yield whose run started run_ns ago, 0 for a plain yield. */
+/* "flag yield_backoff <cap µs>" (0 = off) and "flag yield_start <µs>" set them while the game runs, so one run at one
+   place can compare settings (2026-11-24: the ten workers' plain yields were about 1.2 cores at 99 fps in the field). */
+static _Atomic int64_t g_yield_cap = -1, g_yield_start = 2000000;
+void runtime_yield_backoff_set(int cap_us, int start_us) {
+    if (start_us >= 0) atomic_store(&g_yield_start, (int64_t)start_us * 1000);
+    if (cap_us >= 0) atomic_store(&g_yield_cap, (int64_t)cap_us * 1000);
+    LOG("[flag] yield back-off: sleeps at most %lld us after %lld us of yields (0 = off)", (long long)(atomic_load(&g_yield_cap) / 1000), (long long)(atomic_load(&g_yield_start) / 1000));
+}
+/* "flag yield_fast <bits>" (test, 2026-11-24): 1 = a yield takes the scheduler lock only when a thread waits for a core
+   (a racy look, as runtime_spin_wait's: a waiter missed now is seen at the next yield); 2 = no host sched_yield when the
+   core is not handed over (the Mac has cores to spare; the game's workers poll in short runs of yields between waits). */
+static _Atomic int g_yield_fast;
+void runtime_yield_fast_set(int bits) { atomic_store(&g_yield_fast, bits); LOG("[flag] yield_fast = %d (1 no lock without a core waiter, 2 no host yield)", bits); }
 static uint64_t yield_backoff_ns(uint64_t run_ns) {
-    static int64_t cap = -1, start = 2000000;
+    int64_t cap = atomic_load_explicit(&g_yield_cap, memory_order_relaxed), start = atomic_load_explicit(&g_yield_start, memory_order_relaxed);
     if (cap < 0) {
         const char *e = getenv("TOTK_YIELD_BACKOFF"); int64_t c = 0;
         if (e && !strcmp(e, "on")) c = 250000;
         else if (e && *e) { c = atoll(e) * 1000; const char *colon = strchr(e, ':'); if (colon) start = atoll(colon + 1) * 1000; }
         if (c) LOG("TOTK_YIELD_BACKOFF: a run of yields backs off after %lld us, sleeping at most %lld us", (long long)(start / 1000), (long long)(c / 1000));
-        cap = c;
+        int64_t unset = -1; if (!atomic_compare_exchange_strong(&g_yield_cap, &unset, c)) c = unset;   // a flag set it meanwhile
+        else atomic_store(&g_yield_start, start);
+        cap = c; start = atomic_load(&g_yield_start);
     }
     if (!cap || run_ns < (uint64_t)start) return 0;
     uint64_t s = run_ns / 8; if (s < 10000) s = 10000;
@@ -1116,17 +1162,20 @@ static int svc_thread_(int num, uint64_t *regs) {
             uint64_t y0 = now_ns();
             if (me && me->nsvc != me->yrun_svc + 1) me->yrun_ns = y0;   // another SVC since the last yield: a new run
             if (me) me->yrun_svc = me->nsvc;
+            const int fast = atomic_load_explicit(&g_yield_fast, memory_order_relaxed);
+            int give = 0; uint64_t sb0 = svc_stats_on() ? runtime_now_ns() : 0;   // TOTK_SVC_STATS: a yield's core hand-over, sleep and sched_yield count as blocked time
+            if (!(fast & 1) || __atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) {
             pthread_mutex_lock(&G);   // Horizon yield: hand the core to a waiting thread of equal or higher priority
-            int give = 0; for (thr_t *w = g_core_wait; w && !give; w = w->cnext) give = me->cur_core >= 0 && core_allowed(w, me->cur_core) && w->prio <= me->prio;
-            uint64_t sb0 = svc_stats_on() ? runtime_now_ns() : 0;   // TOTK_SVC_STATS: a yield's core hand-over, sleep and sched_yield count as blocked time
+            for (thr_t *w = g_core_wait; w && !give; w = w->cnext) give = me->cur_core >= 0 && core_allowed(w, me->cur_core) && w->prio <= me->prio;
             if (give) { core_put(me); core_take(me); }
             pthread_mutex_unlock(&G);
+            }
             uint64_t backoff = !give && me ? yield_backoff_ns(y0 - me->yrun_ns) : 0;
             if (backoff) {   // a long poll: sleep with the core given up, as SleepThread(ns) does
                 pthread_mutex_lock(&G); core_put(me); pthread_mutex_unlock(&G);
                 struct timespec ts = {0, (long)backoff}; nanosleep(&ts, 0);
                 pthread_mutex_lock(&G); core_take(me); pthread_mutex_unlock(&G);
-            } else if (!give) sched_yield();
+            } else if (!give && !(fast & 2)) sched_yield();
             if (sb0) t_svc_blocked += runtime_now_ns() - sb0;
 #ifdef GAME_BOTW
             if (me && me->handle == g_main_handle) { g_main_yield_ns += now_ns() - y0; g_main_yield_n++; }
@@ -1399,6 +1448,20 @@ __attribute__((weak)) void runtime_ipc_session_closed(void *s) { (void)s; die("I
 __attribute__((weak)) void runtime_ipc_tmem_closed(void *t) { (void)t; die("transfer memory closed without ipc.c"); }
 uint32_t runtime_handle_new(int session, void *obj) { pthread_mutex_lock(&G); uint32_t h = h_new(session ? O_SESSION : O_TMEM, obj); pthread_mutex_unlock(&G); return h; }
 void *runtime_handle_get(uint32_t h, int session) { pthread_mutex_lock(&G); void *o = h_peek(h, session ? O_SESSION : O_TMEM); pthread_mutex_unlock(&G); return o; }
+/* Removes a session handle without closing the session (ipc.c, shared/: a session made inside a CMIF domain becomes a
+   domain object). */
+void *runtime_handle_take_session(uint32_t h) {
+    pthread_mutex_lock(&G); void *o = h_peek(h, O_SESSION);
+    if (o) {
+#ifdef GAME_BOTW
+        unsigned i = h_index(h);
+#else
+        unsigned i = h - 0x1000;
+#endif
+        g_h[i].type = O_FREE; g_h[i].obj = NULL;
+    }
+    pthread_mutex_unlock(&G); return o;
+}
 // Service-side event: returns the writable handle kept by the service.
 uint32_t runtime_event_new(void) {
     event_t *e = calloc(1, sizeof *e); if (!e) die("event allocation"); e->refs = 1;

@@ -17,13 +17,16 @@ import sys
 from pathlib import Path
 
 from .core import DepsError, cache, fetch, git_fetch, install, jobs, locked, run, say, unpack
+from .offline import activate as _offline
 from .pins import BUILD_TOOLS, SOURCES
+
+_offline()   # a released Launcher's store (offline.py) also for a Makefile's `python3 tools/deps …`
 
 # A build copies a game's sources into its work folder and runs scripts there; they find this repository (and so
 # tools/deps) through MNG_REPO, which every process that imported tools/deps passes on to the ones it starts.
 os.environ.setdefault('MNG_REPO', str(Path(__file__).resolve().parents[2]))
 
-__all__ = ['DepsError', 'cache', 'env', 'path', 'prefix', 'program', 'build_tools', 'LIBRARIES', 'PROGRAMS']
+__all__ = ['DepsError', 'cache', 'env', 'path', 'prefix', 'program', 'build_tools', 'python_environment', 'source', 'LIBRARIES', 'PROGRAMS']
 
 # library or tool name: (folder under the cache, the file whose presence means it is installed)
 def _folder(name):
@@ -44,19 +47,105 @@ PROGRAMS = {'zstd': ('zstd', 'bin/zstd'), 'spirv-cross': ('spirv-cross', 'bin/sp
 CMAKE_SET = ('cmake', 'meson', 'ninja')
 
 
+def package(name):
+    """A pinned package consumed by an isolated build's offline dependency feed."""
+    from .pins import PACKAGES
+    from .core import fetch
+    filename, url, digest = PACKAGES[name]
+    with locked():
+        return fetch(url, digest, filename)
+
+
+def python_environment(name):
+    """An isolated CPython 3.14 tool environment from checked, locally installed wheels."""
+    import platform
+    from .pins import PYTHON_ENVIRONMENTS
+    from .core import fetch
+    if name not in PYTHON_ENVIRONMENTS:
+        raise DepsError(f'unknown Python tool environment: {name}')
+    if sys.platform != 'darwin' or platform.machine() != 'arm64':
+        raise DepsError(f'{name} requires an Apple silicon Mac')
+    wheels = PYTHON_ENVIRONMENTS[name]
+    identity = hashlib.sha256(repr(wheels).encode()).hexdigest()[:16]
+    folder = cache() / f'python-{name}-{identity}'
+    python, done = folder/'bin/python', folder/'.done'
+    if done.is_file() and python.is_file():
+        return python
+    with locked():
+        if done.is_file() and python.is_file():
+            return python
+        host = sys.executable if sys.version_info[:2] == (3, 14) else shutil.which('python3.14', path=os.pathsep.join([
+            '/usr/local/bin', os.environ.get('PATH', '')]))
+        if not host:
+            raise DepsError('Python 3.14 is required: https://www.python.org/downloads/macos/')
+        archives = [fetch(url, digest, filename) for filename, url, digest in wheels]
+        if folder.exists():
+            shutil.rmtree(folder)
+        run([host, '-m', 'venv', folder], f'{name}-venv.log')
+        run([python, '-m', 'pip', 'install', '--no-index', '--no-deps', '--disable-pip-version-check', *archives], f'{name}-pip.log')
+        done.touch()
+    return python
+
+
+# The macOS every library a game links is made for, whatever this Mac's SDK (clang, ld, meson and configure read
+# MACOSX_DEPLOYMENT_TARGET; tools/macho_minos.py LIMIT): with none, clang takes the SDK's version, and Launcher 1.1.5, made
+# on a macOS 27 Mac, carried libraries of minos 27.2 (#2395). The programs (zstd, spirv-cross, …) run only on the Mac that
+# makes them and keep their own flags: spirv-cross is part of the shader translation (user 2026-11-26: "绝对不可以动翻译器").
+MACOS_MIN = '26.0'
+LINKED = ('opus', 'libvpx', 'dav1d', 'ogg', 'vorbis')
+
+
+def _carried():
+    """The Launcher's copy of each built dependency (offline.built), or None for one it does not carry."""
+    from .offline import built
+    def find(name):
+        try:   # a released Launcher's copy, made at the release (user 2026-11-22: "做")
+            return built(_folder(name))
+        except ValueError as e:
+            raise DepsError(str(e)) from None
+    return find
+
+
+def _same_tree(folder, carried):
+    """folder holds exactly the files of the Launcher's copy carried (names and SHA-256)."""
+    from .offline import tree_files
+    return folder.is_dir() and tree_files(folder) == tree_files(carried)
+
+
 def prefix(name):
-    """The installed folder of a pinned dependency (SOURCES), made from its source the first time."""
+    """The installed folder of a pinned dependency (SOURCES), made from its source the first time. With a Launcher's
+    store, the folder is always the copy it carries: one this Mac took from an earlier Launcher (1.1.5's were made on
+    macOS 27) is replaced by the copy of the Launcher in use."""
     if name not in SOURCES:
         raise DepsError(f'unknown dependency {name!r}: one of {", ".join(sorted(SOURCES))}')
     folder = cache() / _folder(name)
-    if (folder / MARKER[name]).exists():
+    carried = _carried()(name)
+    if (folder / MARKER[name]).exists() and (carried is None or _same_tree(folder, carried)):
         return folder
     with locked():
-        if not (folder / MARKER[name]).exists():
+        if carried is not None and not _same_tree(folder, carried):
+            say(f'{name} {SOURCES[name][0]}: the copy the Launcher carries, made at its release')
+            install(folder, lambda stage: shutil.copytree(carried, stage, symlinks=True))
+        elif not (folder / MARKER[name]).exists():
             version = SOURCES[name][0]
             say(f'making {name} {version} from its pinned source, once for this Mac (log: {cache() / "logs"})')
-            install(folder, lambda stage: RECIPES[name](stage))
+            install(folder, lambda stage: _make(name, stage))
     return folder
+
+
+def _make(name, stage):
+    """RECIPES[name](stage), a library made for MACOS_MIN."""
+    if name not in LINKED:
+        return RECIPES[name](stage)
+    before = os.environ.get('MACOSX_DEPLOYMENT_TARGET')
+    os.environ['MACOSX_DEPLOYMENT_TARGET'] = MACOS_MIN
+    try:
+        return RECIPES[name](stage)
+    finally:
+        if before is None:
+            os.environ.pop('MACOSX_DEPLOYMENT_TARGET', None)
+        else:
+            os.environ['MACOSX_DEPLOYMENT_TARGET'] = before
 
 
 def program(name):
@@ -124,6 +213,22 @@ def venv_python():
 
 
 # ---- recipes: each installs into stage (install() renames it to the prefix when it finished) ----
+def source(name):
+    """Pinned source for out-of-tree cross-compilation, shared by device targets."""
+    version, url, pin = SOURCES[name]
+    with locked():
+        if url.endswith('.git'):
+            return _checkout(name)
+        folder = cache() / 'src' / _folder(name)
+        marker = folder / '.mng-source-pin'
+        if not marker.is_file() or marker.read_text().strip() != pin:
+            archive = fetch(url, pin, url.rsplit('/', 1)[1])
+            unpack(archive, folder)
+            marker.write_text(pin + '\n')
+        inside = [p for p in folder.iterdir() if not p.name.startswith('.')]
+        return inside[0] if len(inside) == 1 and inside[0].is_dir() else folder
+
+
 def _source(name):
     """A fresh unpacked copy of a release archive: the folder it holds (one top folder) or the unpacked folder."""
     version, url, want = SOURCES[name]
@@ -155,9 +260,13 @@ def _libvpx(stage):
     if build.exists():
         shutil.rmtree(build)
     build.mkdir(parents=True)
-    run([src / 'configure', '--disable-dependency-tracking', '--disable-examples', '--disable-tools', '--disable-docs',
-         '--disable-unit-tests', '--enable-pic', '--disable-shared', '--enable-static', '--enable-vp9-highbitdepth',
-         f'--prefix={stage}'], 'libvpx-configure.log', cwd=build)
+    # The target named, never guessed from this Mac: libvpx 1.16's configure lists arm64-darwin20 … darwin25 (macOS 26)
+    # only, and on macOS 27 (darwin27) it fell back to generic-gnu, plain C without its NEON / SVE code and CPU
+    # detection (Launcher 1.1.5's libvpx: 159 objects, 1.1.4's: 261). darwin25 is the build of this target for
+    # MACOS_MIN; MACOSX_DEPLOYMENT_TARGET (prefix) sets the minimum.
+    run([src / 'configure', '--target=arm64-darwin25-gcc', '--disable-dependency-tracking', '--disable-examples',
+         '--disable-tools', '--disable-docs', '--disable-unit-tests', '--enable-pic', '--disable-shared', '--enable-static',
+         '--enable-vp9-highbitdepth', f'--prefix={stage}'], 'libvpx-configure.log', cwd=build)
     run(['make', f'-j{jobs()}', 'install'], 'libvpx-make.log', cwd=build)
 
 
@@ -210,14 +319,47 @@ def _cmake_install(name, src, stage, *options, extra_env=None):
     run([tools / 'cmake', '--install', build], f'{name}-install.log', env=env)
 
 
+def spirv_cross_source():
+    """Pinned source tree for targets that cross-compile the in-process translator."""
+    with locked():
+        return _checkout('spirv-cross')
+
+
+# The spirv-cross program's sources and the flags of SPIRV-Cross's CMake Release build of it (its CMakeLists.txt:
+# CMAKE_CXX_STANDARD 11, the CLI target with HAVE_SPIRV_CROSS_GIT_VERSION), compiled with clang alone like build_app.py's
+# (SPIRV_CROSS_SOURCES): no CMake, whose 54 MB a player's Launcher would otherwise carry (user 2026-11-22: "好").
+SPIRV_CROSS_SOURCES = ('main.cpp', 'spirv_cfg.cpp', 'spirv_cpp.cpp', 'spirv_cross.cpp', 'spirv_cross_parsed_ir.cpp',
+                       'spirv_cross_util.cpp', 'spirv_glsl.cpp', 'spirv_hlsl.cpp', 'spirv_msl.cpp', 'spirv_parser.cpp',
+                       'spirv_reflect.cpp')
+SPIRV_CROSS_FLAGS = ('-O3', '-DNDEBUG', '-std=gnu++11', '-arch', 'arm64', '-Wno-deprecated-declarations',
+                     '-DHAVE_SPIRV_CROSS_GIT_VERSION')
+
+
+def spirv_cross_revision(src):
+    """The line --revision prints, as SPIRV-Cross's CMake writes it (gitversion.in.h): git describe of the checkout and
+    the commit's own time (CMake's string(TIMESTAMP) under SOURCE_DATE_EPOCH, local time), the same on every rebuild:
+    nxnative keys its shader cache on that line."""
+    import time
+    git = lambda *a: subprocess.run(['git', '-C', src, *a], capture_output=True, text=True, check=True).stdout.strip()
+    when = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(int(git('log', '-1', '--format=%ct'))))
+    return f'Git commit: {git("describe", "--always", "--tags", "--dirty=+")} Timestamp: {when}'
+
+
 def _spirv_cross(stage):
-    """With CMake, which writes the commit (git describe) into --revision: nxnative keys its shader cache on that line."""
     src = _checkout('spirv-cross')
-    # Its "Timestamp:" is the build time unless SOURCE_DATE_EPOCH is set: the commit's own time keeps the line the same
-    # on every Mac and every rebuild, so the shader cache keyed on it is not thrown away for nothing.
-    when = subprocess.run(['git', '-C', src, 'log', '-1', '--format=%ct'], capture_output=True, text=True, check=True).stdout.strip()
-    _cmake_install('spirv-cross', src, stage, '-DSPIRV_CROSS_CLI=ON', '-DSPIRV_CROSS_STATIC=ON',
-                   '-DSPIRV_CROSS_SHARED=OFF', '-DSPIRV_CROSS_ENABLE_TESTS=OFF', extra_env={'SOURCE_DATE_EPOCH': when})
+    build = cache() / 'build' / 'spirv-cross-build'
+    if build.exists():
+        shutil.rmtree(build)
+    build.mkdir(parents=True)
+    (build / 'gitversion.h').write_text('#ifndef SPIRV_CROSS_GIT_VERSION_H_\n#define SPIRV_CROSS_GIT_VERSION_H_\n'
+                                        f'#define SPIRV_CROSS_GIT_REVISION "{spirv_cross_revision(src)}"\n#endif\n')
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(int(jobs())) as pool:
+        list(pool.map(lambda name: run(['xcrun', 'clang++', *SPIRV_CROSS_FLAGS, f'-I{build}', '-c', src / name,
+                                        '-o', build / f'{name}.o'], f'spirv-cross-{name}.log'), SPIRV_CROSS_SOURCES))
+    (stage / 'bin').mkdir(parents=True)
+    run(['xcrun', 'clang++', '-arch', 'arm64', *[build / f'{n}.o' for n in SPIRV_CROSS_SOURCES], '-o', stage / 'bin/spirv-cross'],
+        'spirv-cross-link.log')
 
 
 def _glslang(stage):

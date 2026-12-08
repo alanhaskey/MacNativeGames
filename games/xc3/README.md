@@ -63,6 +63,17 @@ None of these shows on screen:
 
 ## Build and run
 
+**In one command** (also what NX2Apple's MacNativeGames engine runs, through `game.json`), from the top of the repository:
+
+```sh
+python3.14 games/xc3/build.py "<base>.nsp" -k prod.keys [--update "<2.2.1 update>.nsp"] [--dlc "<add-on>.nsp" ...] \
+    [--shared-fonts <folder>] [-o "Xenoblade Chronicles 3.app"] [--work <folder>]
+```
+
+Without `--update` it builds 1.0.0; the add-ons need 2.2.1. It runs the steps below, each checked against `assets/expected-*.json`, reuses what the work folder already holds, translates every shader ahead of play and compiles them into Metal libraries (`make shader-libs`, about 10 minutes the first time), then packs the app. Without `--work` the work folder is the one the app at `-o` records (`MNGWorkFolder`), else `MacNativeGames-work/xc3` beside the folder of the app, as for every port. The app carries everything the game reads, so the work folder (about 18 GB) can live on another drive and is needed again only to build, update or rebuild.
+
+**By hand**, step by step:
+
 You need Xcode's Command Line Tools and Python 3.14 ([python.org](https://www.python.org/downloads/macos/)); opus and libvpx come with the build (pinned sources, made once per Mac by `tools/deps`; no Homebrew), and `structck.py` uses Xcode's `llvm-objdump`. Xcode itself and the .NET SDK are not needed: the shader translator is prebuilt in `prebuilt/` and checked by its SHA-256.
 
 From `games/xc3`, with a Python 3.14 environment made from `requirements.txt` (`PY=<that python>`):
@@ -100,7 +111,7 @@ Both versions live in one work folder (`extracted/<version>`, `rewritten/<versio
 
 `make boot` opens the game window and writes its log to `XC3_build/logs/boot.log`. The first start translates the game's shaders as they are used; later starts warm them from the cache in a second or two. The system shared fonts can be extracted from your own firmware with `scripts/extract_shared_fonts.py`.
 
-Verification of the rewrite (each module): `third_party/d2r/structck.py XC3_build/rewritten/v100 <module> XC3_build/extracted/v100/exefs/<module>` and `third_party/d2r/equiv.py` with the same arguments plus `--min-eff 8`. Set `DM_ROOT` to the work folder so `structck.py` keeps its cache there. `make prepare` checks every rewritten module against `rewritten_sha256` in the manifest.
+Verification of the rewrite (each module): `third_party/d2r/structck.py XC3_build/rewritten/v100 <module> XC3_build/extracted/v100/exefs/<module>` and `third_party/d2r/equiv.py` with the same arguments plus `--min-eff 8` (it needs Unicorn: a Python environment made from `requirements-dev.txt`, which the build does not install). Set `DM_ROOT` to the work folder so `structck.py` keeps its cache there. `make prepare` checks every rewritten module against `rewritten_sha256` in the manifest.
 
 Keys as in the other ports: WASD the left stick, arrow keys the right stick (camera), J is A, K or Space is B, I is X, U is Y, Q / E are L / R, Option / Shift are ZL / ZR, Return is +, Tab or Escape is −, T F G H the D-pad. A game controller works too. Key 1 opens the settings panel (from TotK): overlay and FPS graph, controller type, mouse, rumble, and key bindings for keyboard, mouse and controller, saved for the next start. In 2.2.1, **Render resolution** draws the game's scene at the full 1920×1080, or at 2K (2552×1440, which the game scales down to its 1080p picture), instead of its own 960×540 (half the output, as the Switch does); it applies at the next start and is off by default. Rows this game cannot use yet (frame lock above 30, frame interpolation, output resolution, aspect ratio) show one fixed value. On a controller, L3 + R3 together open it.
 

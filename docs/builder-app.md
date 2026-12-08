@@ -9,18 +9,84 @@ Its Settings, Mods, Controls, Storage and Saves pages (opened under a game's car
 behind them stay in `tools/builder`, the models the pages call through `tools/builder_jobs/tab_*.py`
 ([builder.md](builder.md)).
 
-## Make it
+From 20 November 2026 the window's own code (the SwiftUI app, the files its signed release carries, the iPhone / iPad
+Launcher) is kept apart from the porting code, in a repository of its own that is not public; players download the
+Launcher. What it runs stays here: `tools/builder_jobs`, `tools/builder`, `tools/mng.py`, `build_app.py` and the games,
+which a release carries as its source.
 
-With the Xcode command line tools (`xcode-select --install`) and this checkout:
+## Download builds
 
-```sh
-python3 tools/builder_app/make_app.py            # -> ~/Applications/MNG Launcher.app
-```
+The recommended download on GitHub Releases is `MNG-Launcher-<version>-macOS-arm64.dmg`.
+Open it, drag `MNG Launcher.app` to Applications, eject the image, then open the installed app.
+The ZIP is an alternative. Official downloads are Developer ID signed and Apple notarized.
+Players do not re-sign the downloaded Launcher, configure signing certificates or submit it for notarization.
 
-It builds the window with `swift build`, puts a Python 3.14 inside the app (python-build-standalone 20261021, checked
-against its pinned SHA-256, plus `cryptography` at the build's own pin), records this checkout's path in its
-`Info.plist` (`MNGRepo`) and signs it ad hoc. About 40 seconds and 93 MB. The app runs the checkout it was made from:
-after `git pull`, the next build uses the new code; make the app again only when `tools/builder_app` changed.
+A portable build includes Python and its matching source snapshot; players do not compile the Launcher or
+need a checkout. At first use, the source is verified and extracted to
+`~/Library/Application Support/MacNativeGames/Builder/sources/<archive-sha256>`. Old source versions remain
+available to games that recorded them. Building a game needs the player's own game files and keys.
+
+**No developer tools** (2026-11-17): the source snapshot carries `.prebuilt/`, the programs a Mac build would
+otherwise compile (each game version's runtime, SPIRV-Cross, the warm-up tool, the update unpacker), compiled by
+the release from the same commit (`tools/prebuilt.py`, with a manifest of the commit and each file's SHA-256). A
+build takes a program only when the folder belongs to the source's commit and the file matches; anything else is
+compiled as before, so a checkout, or a source with local changes, still needs the command line tools. The
+Launcher's first build page then shows "developer tools: not needed" and runs no `xcrun`, `git` or `make`, which
+on a Mac without them open Apple's install dialog. Ocarina of Time still needs the full Xcode with its Metal
+toolchain: it compiles the shaders translated from the player's own game; the build page says so and links Xcode.
+An iPhone / iPad build needs Xcode too.
+
+The Build page is three pages: 1 this Mac (what is missing, with its fix), 2 the game files and keys, 3 where the
+app goes and the build. Next opens when the page is done.
+
+### New code comes with a new Launcher
+
+Every job a Launcher runs, an express update too, uses the source that Launcher carries; its log names it
+(`Code: <commit> (the code this Launcher carries)`). New code reaches players only in a new Launcher (user 2026-11-20).
+From 1.0.2 to 1.1.1 a Launcher also downloaded signed source releases (tag `source-*`) and built with the newest; that
+is gone from the Launcher after 1.1.1. The home page still reads the release list at most once in ten minutes, only for
+the newest `launcher-v*` release (the version label turns blue, the update button below); GitHub is asked with the
+User-Agent `MNG-Launcher` and nothing about the player.
+
+### The Launcher updates itself (the button at the top right)
+
+A new Launcher once had to be downloaded and dragged into Applications, and the only sign of one was the version label
+turning blue (its click downloads the disk image). A Launcher with the update button does it in one click:
+
+- **The button.** At the home page's top right, only while a newer `launcher-v*` release is out (the same read of the
+  release list as above, no other request). It is off while a build or a game's update runs: those use the Python
+  inside the app.
+- **What a click does.** `launcher_update.py` (the Launcher's own repository), shipped inside the signed app beside
+  `launcher_releases.py`, downloads the release's `MNG-Launcher-<version>-macOS-arm64.zip` from GitHub, unpacks it and
+  takes the app only when all of this holds: the archive is the size the release list names and holds the app alone (no
+  name or link that would land outside it); the app says this bundle ID and that version, higher than the running one;
+  its code signature is whole and satisfies the designated requirement of the Launcher that is running (the same
+  Developer ID team and bundle ID); and macOS accepts it as notarized. The window shows the download, the check, then
+  quits.
+- **The swap.** A small shell script outside the app waits for the Launcher to quit, moves the old app aside, moves the
+  new one in and opens it; when the new one cannot be put in place the old one comes back and says so at its next
+  start. The design is Sparkle's (verify before replacing, replace after the app has quit, from outside the bundle).
+- **When it cannot.** A refused download, a folder that cannot be written (a disk image, another account's
+  Applications), or macOS running the Launcher from a translocated copy: the window says why under the button and
+  offers the plain download. Nothing was changed.
+- **A first time by hand.** A Launcher from before the button (1.0.6 and older) has no updater: it is replaced once the
+  old way.
+
+For tests, `MNG_LAUNCHER_UPDATE_TEST` in the Launcher's environment shows the button without a newer release and lets
+the same version be installed again: `1` reads the Launcher's own release list, an address
+(`http://127.0.0.1:8000/releases.json`) another one; `MNG_LAUNCHER_UPDATE_CLICK=1` with it presses the button two seconds
+after the start. No check of the download changes: a Developer ID Launcher still takes only a notarized app of its own
+team. `tests/test_launcher_self_update.py` runs the whole update and every refusal with small apps signed ad hoc, and
+with `MNG_TEST_LAUNCHER_RELEASES=<folder of <version>/release/>` with two real signed releases.
+
+## Where the Launcher comes from
+
+Only from its releases: the DMG (or ZIP) on GitHub Releases, signed and notarized, which updates itself from its button.
+It is no longer made from this checkout (its code is in its own repository since 2026-11-20). A release carries the
+committed source of one MacNativeGames commit (`source.tar.gz`, with that commit's `.prebuilt` programs) and runs only
+it. The engine's tests are this repository's own
+(`python3 -m unittest discover -s tests`); the window's are in the Launcher's repository, with the checks of what the
+window and this engine must agree on.
 
 ## What the player does
 
@@ -87,7 +153,7 @@ the running job follows its events and shows it as its own ("Started from …"),
 
 | Part | Where | Rule |
 |---|---|---|
-| Window | `tools/builder_app/Sources/MNGBuilder` (SwiftUI) | Shows what the jobs print; holds no rule. Texts in `Strings.swift`, Chinese when the Mac's first language is |
+| Window | The Launcher's own repository (SwiftUI, not public) | Shows what the jobs print; holds no rule. Texts in `Strings.swift`, Chinese when the Mac's first language is |
 | Jobs | `tools/builder_jobs` (Python) | `classify`, `checks` print one JSON object; `build` prints one event per line (`events.py`) |
 | What a file is | `classify.py`, `identify.py` | `build_app.py`'s own readers (`ticket_title_ids`, `npdm_program_id`, `title_kind`, `VERSIONS`), imported, never restated |
 | Progress | `history.py` | Each step is a log `build_app.py` starts in `<work>/logs`; the bar is last build's step times on this Mac (no guessed durations); a first build follows the four stages and shows no time left |

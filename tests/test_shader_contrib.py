@@ -1,4 +1,6 @@
 """The player's contribution file (totk_shader_contrib.h): written by the runtime, merged by scripts/shader_list.py."""
+import contextlib
+import io
 import json
 import re
 import os
@@ -148,6 +150,11 @@ class SwitchTwoSeedTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaisesRegex(ValueError, 'shader key rule'):
                     key_source(str(self.seed(tmp, 'dkb', rule=rule)))
+            # a seed made before it named every shader as well: its keys place inbox rows whatever app sent them
+            # (held_under_the_rule), so keys of another rule would let that rule's rows into the list
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, 'shader key rule'):
+                    key_source(str(self.seed(tmp, 'pkp', identity=False, rule=rule)))
 
     def test_it_must_be_of_the_same_game_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,8 +210,8 @@ class ShaderInboxTests(unittest.TestCase):
 
     @staticmethod
     def pending(rows):
-        return [{'id': str(i + 1), 'kind': r[0], 'body': r, 'players': 1, 'versions': ['1.0.0'], 'platforms': ['mac']}
-                for i, r in enumerate(rows)]
+        return [{'id': str(i + 1), 'kind': r[0], 'body': r, 'players': 1, 'versions': ['1.0.0'], 'platforms': ['mac'],
+                 'aside': None} for i, r in enumerate(rows)]
 
     def keys(self):
         keys = {g: set() for g in collect_shaders.GAMES}
@@ -216,7 +223,7 @@ class ShaderInboxTests(unittest.TestCase):
         lists = lists_for()
         with mock.patch.object(collect_shaders, 'inbox_pending', lambda base, token, game: by_game.get(game, [])):
             done = collect_shaders.merge_inbox('https://inbox.test', 't', lists, keys, {})
-        return lists, keys, {game: (line, ids) for line, game, ids in done}
+        return lists, keys, {game: (line, ids, aside) for line, game, ids, aside in done}
 
     def test_another_games_pipelines_an_app_sent_go_to_that_game(self):
         # 2026-11-11: an Ocarina of Time install sent 418 Tears of the Kingdom pipelines and they went into Ocarina of Time's list
@@ -235,13 +242,15 @@ class ShaderInboxTests(unittest.TestCase):
         self.assertEqual(lists['oot'].variants, {(self.OOT, '{}')})
         self.assertTrue(all(not s.variants for g, s in lists.items() if g != 'oot'))
         self.assertEqual(done['oot'][1], ['2'], 'the row nobody holds is not marked done')
-        self.assertIn("1 rows of shaders no game here has and outside oot's full seed", done['oot'][0])
+        self.assertEqual(done['oot'][2], {'1': 'unrecognized'}, 'it is set aside, no longer waiting to merge')
+        self.assertIn("1 rows of shaders no game here has and outside oot's full seed (set aside)", done['oot'][0])
 
     def test_rows_several_other_games_hold_are_left_out(self):
         lists, _, done = self.merge({'oot': self.pending([f'V\t{self.BOTW}\t{{}}'])})
         self.assertTrue(all(not s.variants for s in lists.values()))
-        self.assertIn('1 rows several games share (left out)', done['oot'][0])
-        self.assertEqual(done['oot'][1], ['1'])
+        self.assertIn('1 rows several games share (set aside)', done['oot'][0])
+        self.assertEqual(done['oot'][1], [], 'not merged: never marked done')
+        self.assertEqual(done['oot'][2], {'1': 'shared'})
 
     def test_a_game_without_a_full_seed_takes_new_shaders_and_shared_ones(self):
         lists, keys, done = self.merge({'botw': self.pending([f'V\t{self.NEW}\t{{}}', f'V\t{self.BOTW}\t{{}}']),
@@ -253,8 +262,8 @@ class ShaderInboxTests(unittest.TestCase):
         self.assertEqual(done['botw'][1], ['1', '2'])
 
     def test_switch_2_rows_only_from_apps_of_the_current_key_rule(self):
-        # an app made before the key rule (nvn_ctl.h NVN2_KEY_RULE) sends keys no list or seed names: never merged, marked
-        # done; one this repository cannot place (a fork, a build outside git, an export without builds) stays in the inbox
+        # an app made before the key rule (nvn_ctl.h NVN2_KEY_RULE) sends keys no list or seed names: never merged, set aside
+        # as such; one this repository cannot place (a fork, a build outside git, an export without builds) is set aside too
         rows = self.pending([f'V\t{"1" * 64}\t{{}}', f'V\t{"2" * 64}\t{{}}', f'V\t{"3" * 64}\t{{}}', f'V\t{"4" * 64}\t{{}}'])
         for row, builds in zip(rows, (['old1', 'new1'], ['old1', 'old2'], ['fork1'], None)):
             if builds:
@@ -264,9 +273,107 @@ class ShaderInboxTests(unittest.TestCase):
                 mock.patch.object(collect_shaders, 'build_rule', lambda build, since: rule[build]):
             lists, _, done = self.merge({'pokopia': rows})
         self.assertEqual(lists['pokopia'].variants, {('1' * 64, '{}')})
-        self.assertEqual(done['pokopia'][1], ['1', '2'])
-        self.assertIn('1 only from apps of an older shader key rule (marked done, not merged)', done['pokopia'][0])
-        self.assertIn('2 from app builds not in this repository (left in the inbox)', done['pokopia'][0])
+        self.assertEqual(done['pokopia'][1], ['1'])
+        self.assertEqual(done['pokopia'][2], {'2': 'old-key-rule', '3': 'unrecognized', '4': 'unrecognized'})
+        self.assertIn('1 only from apps of an older shader key rule (set aside, not merged)', done['pokopia'][0])
+        self.assertIn('2 from app builds not in this repository, of shaders no game here holds (set aside)',
+                      done['pokopia'][0])
+
+    def test_switch_2_rows_go_by_the_shaders_they_name_before_their_apps_build(self):
+        # 2026-11-25: 1,812 Bananza and 157 Pokopia rows stayed in the inbox because their apps' build was no commit of this
+        # repository: "458753" / "655361" (the CFBundleVersion an app without MNGSourceCommit reports), an iPhone's "1", two
+        # forks' commits. 1,571 and 157 of them named only shaders the game's keys hold. A key is the shader's bytes under
+        # the lists' key rule, so a row whose shaders a Switch 2 game of that rule holds is of the rule, whatever app sent
+        # it; the build decides only for a row none of them holds.
+        mine, mine2, theirs, new, new2 = '5' * 64, '6' * 64, '7' * 64, '8' * 64, '9' * 64
+        keys = self.keys(); keys['dkb'] = {mine, mine2}; keys['pokopia'] = {theirs}
+        dkb = self.pending([f'V\t{mine}\t{{}}', '\t'.join(pipeline(mine, mine)), f'V\t{new}\t{{}}',
+                            '\t'.join(pipeline(mine, new)), f'V\t{mine2}\t{{}}', f'V\t{new2}\t{{}}'])
+        for row, builds in zip(dkb, (['458753'], ['458753', '1'], ['1'], ['1'], ['old1'], ['old1'])):
+            row['builds'] = builds
+        pkp = self.pending([f'V\t{theirs}\t{{}}', f'V\t{new}\t{{}}', f'V\t{self.TOTK}\t{{}}'])
+        for row in pkp:
+            row['builds'] = ['655361']
+        rule = {'458753': 'unknown', '655361': 'unknown', '1': 'unknown', 'old1': 'no'}
+        with mock.patch.object(collect_shaders, 'key_rule_commit', lambda: 'k' * 40), \
+                mock.patch.object(collect_shaders, 'build_rule', lambda build, since: rule[build]):
+            lists, _, done = self.merge({'dkb': dkb, 'pokopia': pkp}, keys)
+        self.assertEqual(lists['dkb'].variants, {(mine, '{}'), (mine2, '{}')})
+        self.assertIn(pipeline(mine, mine), lists['dkb'].warm)
+        self.assertNotIn(pipeline(mine, new), lists['dkb'].warm, 'one shader no game holds: not placed by what it names')
+        self.assertEqual(done['dkb'][1], ['1', '2', '5'], 'the rows no game holds are not merged')
+        self.assertEqual(done['dkb'][2], {'6': 'old-key-rule', '3': 'unrecognized', '4': 'unrecognized'})
+        self.assertIn('3 placed by the shaders they name (their app builds are of an older key rule or not in this '
+                      'repository)', done['dkb'][0])
+        self.assertIn('1 only from apps of an older shader key rule (set aside, not merged)', done['dkb'][0])
+        self.assertIn('2 from app builds not in this repository, of shaders no game here holds (set aside)',
+                      done['dkb'][0])
+        self.assertEqual(lists['pokopia'].variants, {(theirs, '{}')},
+                         'a shader no game holds is not a new shader of the game on the word of a build no one can place')
+        self.assertEqual(lists['totk'].variants, set(), 'keys of another rule (a Switch 1 game\'s) do not say the row\'s rule')
+        self.assertEqual(done['pokopia'][1], ['1'])
+
+    def test_only_a_switch_2_game_of_the_lists_rule_places_a_row_by_its_shaders(self):
+        # Ocarina of Time's keys follow another rule (nvn_ctl.h "nvn2-ctl48-zero-30", the one Bananza and Pokopia left),
+        # and its seed records none: a key it holds does not say the row is of the lists' rule
+        mine, theirs = '5' * 64, '7' * 64
+        keys = self.keys(); keys['dkb'] = {mine}; keys['pokopia'] = {theirs}
+        held = lambda *lines: collect_shaders.held_under_the_rule('\n'.join(lines) + '\n', keys)
+        self.assertTrue(held(f'V\t{mine}\t{{}}'))
+        self.assertTrue(held('\t'.join(pipeline(theirs, theirs))), 'the other Switch 2 game holds it: owner() sends it there')
+        self.assertFalse(held(f'V\t{self.OOT}\t{{}}'))
+        self.assertFalse(held(f'V\t{self.TOTK}\t{{}}'))
+        self.assertFalse(held('\t'.join(pipeline(mine, theirs))), 'one game must hold every shader of a pipeline')
+        self.assertFalse(held('\t'.join(pipeline('', ''))), 'a pipeline naming no shader says nothing')
+        self.assertFalse(held(f'V\t{mine}\tnot a bind state'), 'a line the merge cannot read')
+        self.assertFalse(held(f'V\t{mine}\t{{}}', f'V\t{"8" * 64}\t{{}}'), 'every line of the row')
+        self.assertFalse(held(''))
+
+    def test_what_the_current_rules_apps_bring_names_the_shaders_for_the_rest_of_the_round(self):
+        # Pokopia makes shaders at run time, so its keys grow with what current apps send. An older app's pipeline of
+        # such a shader arrived first: it is taken in the same round, not marked done unmerged for good.
+        made, other = '5' * 64, '6' * 64
+        rows = self.pending(['\t'.join(pipeline(made, made)), f'V\t{made}\t{{}}', f'V\t{other}\t{{}}'])
+        for row, builds in zip(rows, (['old1'], ['new1'], ['old1'])):
+            row['builds'] = builds
+        rule = {'new1': 'yes', 'old1': 'no'}
+        with mock.patch.object(collect_shaders, 'key_rule_commit', lambda: 'k' * 40), \
+                mock.patch.object(collect_shaders, 'build_rule', lambda build, since: rule[build]):
+            lists, _, done = self.merge({'pokopia': rows})
+        self.assertEqual(lists['pokopia'].variants, {(made, '{}')})
+        self.assertIn(pipeline(made, made), lists['pokopia'].warm)
+        self.assertEqual(done['pokopia'][1], ['1', '2'], 'the inbox\'s order; the third names nothing: set aside')
+        self.assertEqual(done['pokopia'][2], {'3': 'old-key-rule'})
+        self.assertIn('1 only from apps of an older shader key rule (set aside, not merged)', done['pokopia'][0])
+
+    def test_a_sender_that_named_its_key_rule_is_placed_by_it_not_by_its_build(self):
+        # Apps since 2026-11-25 name the rule their file was written with; the inbox's export pairs it with the build
+        # (sources: [build, rule]). The build, a guess, places only a sender that named none.
+        new = ['1' * 64, '2' * 64, '3' * 64, '4' * 64, '5' * 64]
+        rows = self.pending([f'V\t{key}\t{{}}' for key in new])
+        rows[0]['sources'] = [['458753', collect_shaders.KEY_RULE]]         # no commit, the current rule: taken
+        rows[1]['sources'] = [['1', 'nvn2-ctl48-zero-30']]                  # an older rule by name: done, never merged
+        rows[2]['sources'] = [['655361', None]]                             # says neither: set aside
+        rows[3]['sources'] = [['new1', None], ['1', 'nvn2-ctl48-zero-30']]  # one sender of the current rule is enough
+        # a rule this checkout does not know (a fork's, or the next one before the lists move to it) is not an older one:
+        # the row is set aside, looked at again in the next merge
+        rows[4]['sources'] = [['fork9', 'nvn2-a-rule-of-later']]
+        self.assertIn('nvn2-ctl48-zero-30', collect_shaders.OLDER_KEY_RULES)
+        self.assertNotIn(collect_shaders.KEY_RULE, collect_shaders.OLDER_KEY_RULES)
+        for row in rows:
+            row['builds'] = [build for build, _ in row['sources']]
+        rule = {'655361': 'unknown', 'new1': 'yes'}   # git is not asked about a build whose app named its rule (KeyError)
+        with mock.patch.object(collect_shaders, 'key_rule_commit', lambda: 'k' * 40), \
+                mock.patch.object(collect_shaders, 'build_rule', lambda build, since: rule[build]):
+            lists, _, done = self.merge({'pokopia': rows})
+        self.assertEqual(lists['pokopia'].variants, {(new[0], '{}'), (new[3], '{}')})
+        self.assertEqual(done['pokopia'][1], ['1', '4'])
+        self.assertEqual(done['pokopia'][2], {'2': 'old-key-rule', '3': 'unrecognized', '5': 'unrecognized'})
+        self.assertIn('1 only from apps of an older shader key rule (set aside, not merged)', done['pokopia'][0])
+        self.assertIn('2 from app builds not in this repository, of shaders no game here holds (set aside)',
+                      done['pokopia'][0])
+        self.assertEqual(collect_shaders.sent_under(rows[0], None), {'yes'}, 'a named rule needs no commit of the rule')
+        self.assertEqual(collect_shaders.sent_under({'builds': ['0123abc']}, None), {'unknown'}, 'an export without sources')
 
     def test_without_the_rules_commit_no_switch_2_row_is_placed(self):
         rows = self.pending([f'V\t{"1" * 64}\t{{}}'])
@@ -275,6 +382,7 @@ class ShaderInboxTests(unittest.TestCase):
             lists, _, done = self.merge({'pokopia': rows})
         self.assertEqual(lists['pokopia'].variants, set())
         self.assertEqual(done['pokopia'][1], [])
+        self.assertEqual(done['pokopia'][2], {'1': 'unrecognized'}, 'looked at again next round')
 
     def test_a_build_is_placed_by_git(self):
         head = subprocess.run(['git', '-C', str(TOTK), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
@@ -292,19 +400,99 @@ class ShaderInboxTests(unittest.TestCase):
         lists = lists_for()
         with mock.patch.object(collect_shaders, 'inbox_pending', broken):
             done = collect_shaders.merge_inbox('https://inbox.test', 't', lists, self.keys(), {})
-        self.assertTrue(done and all(ids == [] and 'HTTP 401' in line for line, _, ids in done))
+        self.assertTrue(done and all(ids == [] and aside == {} and 'HTTP 401' in line for line, _, ids, aside in done))
 
     def test_pending_follows_the_pages(self):
-        pages = {0: {'rows': [{'id': '1'}, {'id': '2'}], 'next': '2'}, 2: {'rows': [{'id': '3'}], 'next': None}}
+        # the new rows and the ones an earlier merge set aside (looked at again), in the inbox's order
+        pages = {('new', 0): {'rows': [{'id': '1'}, {'id': '4'}], 'next': '4'}, ('new', 4): {'rows': [{'id': '5'}], 'next': None},
+                 ('aside', 0): {'rows': [{'id': '3', 'aside': 'shared'}], 'next': None}}
         asked = []
         def call(base, token, path, payload=None):
             asked.append(path)
-            return pages[int(path.split('after=')[1].split('&')[0])]
+            status = path.split('status=')[1].split('&')[0]
+            return pages[status, int(path.split('after=')[1].split('&')[0])]
         with mock.patch.object(collect_shaders, 'inbox_call', call):
             rows = collect_shaders.inbox_pending('https://inbox.test', 't', 'totk')
-        self.assertEqual([r['id'] for r in rows], ['1', '2', '3'])
-        self.assertEqual(len(asked), 2)
+        self.assertEqual([r['id'] for r in rows], ['1', '3', '4', '5'])
+        self.assertEqual(len(asked), 3)
         self.assertTrue(all(p.startswith('/v1/export?game=totk&') for p in asked))
+
+    def test_an_inbox_that_returns_new_rows_for_any_status_gives_each_once(self):
+        # an inbox from before rows could be set aside does not know status: it answers with the new rows again
+        def call(base, token, path, payload=None):
+            return {'rows': [{'id': '1'}, {'id': '2'}], 'next': None}
+        with mock.patch.object(collect_shaders, 'inbox_call', call):
+            rows = collect_shaders.inbox_pending('https://inbox.test', 't', 'totk')
+        self.assertEqual([r['id'] for r in rows], ['1', '2'])
+
+    def test_rows_set_aside_before_are_looked_at_again(self):
+        rows = self.pending([f'V\t{self.OOT}\t{{}}', f'V\t{self.NEW}\t{{}}', f'V\t{"d" * 64}\t{{}}'])
+        rows[0]['aside'] = 'unrecognized'   # its game holds it now: merged, marked done
+        rows[1]['aside'] = 'unrecognized'   # still no game's: nothing to tell the inbox
+        rows[2]['aside'] = 'shared'         # set aside for another reason now
+        lists, _, done = self.merge({'oot': rows})
+        self.assertEqual(lists['oot'].variants, {(self.OOT, '{}')})
+        self.assertEqual(done['oot'][1], ['1'])
+        self.assertEqual(done['oot'][2], {'3': 'unrecognized'})
+
+    def test_an_inbox_that_cannot_set_rows_aside_is_not_asked_to(self):
+        # its mark would take "aside" for "done": the rows would read as merged
+        rows = self.pending([f'V\t{self.NEW}\t{{}}', f'V\t{self.OOT}\t{{}}'])
+        for row in rows:
+            del row['aside']
+        lists, _, done = self.merge({'oot': rows})
+        self.assertEqual(done['oot'][1], ['2'])
+        self.assertEqual(done['oot'][2], {})
+        self.assertIn('the inbox cannot set rows aside yet (deploy the site): 1 rows stay waiting', done['oot'][0])
+
+    def test_rows_of_builds_that_keyed_a_game_by_another_games_rule_are_set_aside_as_such(self):
+        # 2026-11-30: the 306 Ocarina of Time rows waiting since 2026-11-13 came from one install of d763c68: Ocarina of Time
+        # built the shared graphics layer from f8b7dfbd and took Bananza's and Pokopia's key rule with it until 6dd9ab5c
+        head = subprocess.run(['git', '-C', str(TOTK), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+        rows = self.pending([f'V\t{self.NEW}\t{{}}', f'V\t{"d" * 64}\t{{}}', f'V\t{"e" * 64}\t{{}}',
+                             f'V\t{"9" * 64}\t{{}}'])
+        for row, sources in zip(rows, ([['d763c68', None]], [[head[:7], None]], [['d763c68', None], ['dev', None]],
+                                       [['d763c68', None], ['d763c68', 'nvn2-ctl48-zero-30']])):
+            row['sources'] = sources
+        lists, _, done = self.merge({'oot': rows})
+        self.assertEqual(lists['oot'].variants, set())
+        self.assertEqual(done['oot'][2], {'1': 'old-key-rule', '2': 'unrecognized', '3': 'unrecognized',
+                                          '4': 'unrecognized'}, 'every sender must be such a build')
+        self.assertIn('1 of them from builds that keyed oot\'s shaders by another game\'s rule', done['oot'][0])
+
+    def test_a_switch_2_row_a_build_cannot_place_goes_by_the_keys_its_list_had_under_the_older_rule(self):
+        # 2026-11-30: 239 Bananza rows from iPhones (build "1", no commit) waited since 2026-11-12: 235 keys, every one in
+        # Bananza's list as it was before the lists moved to the current rule, none in it now
+        since = collect_shaders.key_rule_commit()
+        self.assertTrue(since, 'the rule is committed')
+        older = collect_shaders.older_rule_keys('dkb')
+        self.assertGreater(len(older), 1000, "Bananza's list before the rule's commit")
+        old_key, new_key = sorted(older)[0], '9' * 64
+        keys = self.keys(); keys['dkb'] = {'5' * 64}
+        rows = self.pending([f'V\t{old_key}\t{{}}', f'V\t{new_key}\t{{}}'])
+        for row in rows:
+            row['builds'] = ['1']
+        with mock.patch.object(collect_shaders, 'build_rule', lambda build, since: 'unknown'):
+            lists, _, done = self.merge({'dkb': rows}, keys)
+        self.assertEqual(lists['dkb'].variants, set())
+        self.assertEqual(done['dkb'][2], {'1': 'old-key-rule', '2': 'unrecognized'})
+
+    def test_the_mark_names_each_reason_rows_are_set_aside_for(self):
+        sent = []
+        def call(base, token, path, payload=None):
+            sent.append((path, payload))
+            return {'marked': len(payload['ids'])}
+        inbox = [('line', 'oot', ['1', '2'], {'3': 'old-key-rule', '4': 'unrecognized', '5': 'old-key-rule'}),
+                 ('line', 'dkb', [], {})]
+        printed = io.StringIO()   # run.sh reads the tests' last line: nothing of this may follow it
+        with mock.patch.object(collect_shaders, 'inbox_call', call), contextlib.redirect_stdout(printed):
+            collect_shaders.mark_inbox('https://inbox.test', 't', inbox, 'abc1234')
+        self.assertEqual(printed.getvalue().splitlines(), ['inbox oot: 2 rows marked done (abc1234)',
+                                                           'inbox oot: 2 rows set aside (old-key-rule, abc1234)',
+                                                           'inbox oot: 1 rows set aside (unrecognized, abc1234)'])
+        self.assertEqual(sent, [('/v1/mark', {'game': 'oot', 'ids': ['1', '2'], 'ref': 'abc1234'}),
+                                ('/v1/mark', {'game': 'oot', 'ids': ['3', '5'], 'ref': 'abc1234', 'aside': 'old-key-rule'}),
+                                ('/v1/mark', {'game': 'oot', 'ids': ['4'], 'ref': 'abc1234', 'aside': 'unrecognized'})])
 
     def test_the_token_never_reaches_the_command_line(self):
         seen = {}
@@ -332,6 +520,90 @@ class ShaderInboxTests(unittest.TestCase):
                              capture_output=True, text=True, env={**os.environ, 'SHADER_INBOX_TOKEN': 't'})
         self.assertEqual(run.returncode, 2)
         self.assertIn('no seed of oot', run.stderr)
+
+
+class MeshAndComputeRowsTests(unittest.TestCase):
+    """2026-11-30: a player's Ocarina of Time session drew 3 mesh pipelines no list had (383, 265 and 69 ms each at their
+    draw), and 97 of the 100 mesh rows this Mac had ever recorded were in no list: the runtime contributed no M or C row
+    and this merge dropped them ("97 lines dropped"). An M row is ('M', task variant or '-', key), a C row ('C', variant)."""
+    MESH, FRAG, TASK, COMPUTE = 'd' * 64, 'e' * 64, '9' * 64, '8' * 64
+
+    def rows(self):
+        key = pipeline(self.MESH, self.FRAG)[1]
+        return f'M\t-\t{key}', f'M\t{name(self.TASK)}\t{key}', f'C\t{name(self.COMPUTE)}'
+
+    def test_mesh_and_compute_rows_are_taken(self):
+        plain, tasked, compute = self.rows()
+        items, dropped = contribution_items('\n'.join(['# header', plain, tasked, compute, plain]) + '\n')
+        self.assertEqual(dropped, 0)
+        self.assertEqual([line for line, _ in items], [plain, tasked, compute], 'each once')
+        shaders = [sorted(collect_shaders.item_shaders(item)) for _, item in items]
+        self.assertEqual(shaders, [sorted([self.MESH, self.FRAG]), sorted([self.MESH, self.FRAG, self.TASK]), [self.COMPUTE]])
+
+    def test_a_mesh_row_naming_a_shader_no_one_holds_stays_out_of_a_full_seed_game(self):
+        lists = lists_for(('oot', 'totk'))
+        _, tasked, _ = self.rows()
+        keys = {'oot': {self.MESH, self.FRAG}, 'totk': set()}   # the task shader is no game's
+        line, left = collect_shaders.merge_text('file', tasked + '\n', 'oot', lists, keys, {})
+        self.assertEqual(lists['oot'].warm, set() if isinstance(lists['oot'].warm, set) else type(lists['oot'].warm)())
+        self.assertEqual(left, {tasked: collect_shaders.UNRECOGNIZED})
+
+    def test_mesh_rows_go_only_to_a_game_with_its_own_merge(self):
+        # a mesh pipeline is Ocarina of Time's (the Switch 2 games of games/totk draw none); the shared shader_list.py
+        # cannot keep an M row, so another game's list never gets one, whatever app sent it
+        lists = lists_for(('pokopia',))
+        plain, _, compute = self.rows()
+        items, _ = contribution_items(plain + '\n' + compute + '\n')
+        part = collect_shaders.merge_items('pokopia', items, lists, {})
+        self.assertNotIn(('M',), {row[:1] for row in lists['pokopia'].warm})
+        self.assertIn(('C', name(self.COMPUTE)), lists['pokopia'].warm, 'a compute row is any game\'s')
+        self.assertIn('1 mesh rows left out (only a game with its own merge keeps them)', part)
+
+    def test_the_runtime_contributes_the_mesh_and_compute_pipelines_it_builds(self):
+        # every place that records an M or C row for this Mac (pso_user_record) also hands it to the contribution file
+        nvn = TOTK / 'third_party/d2r_gfx/gfx/nvn'
+        mesh = (nvn / 'nvn_mesh_tasks.inc').read_text()
+        at = mesh.index('pso_user_record("M\\t%s\\t%s\\n"')
+        self.assertIn('pso_contribute_mesh(', mesh[at:at + 200], 'a mesh pipeline built at its draw')
+        mtl = (nvn / 'nvn_mtl.m').read_text()
+        at = mtl.index('pso_user_record("C\\t%s\\n", cs->key)')
+        self.assertIn('pso_contribute_compute(cs->key)', mtl[at:at + 120], 'a compute pipeline built at its dispatch')
+        self.assertEqual(mtl.count('pso_user_record("C\\t'), 1, 'one place records compute pipelines')
+        contrib = (nvn / 'totk_shader_contrib.h').read_text()
+        self.assertIn('[line hasPrefix:@"M\\t"] || [line hasPrefix:@"C\\t"]', contrib, 'M and C rows are rows of the file')
+
+    def test_every_copy_that_contributes_render_pipelines_contributes_compute_ones(self):
+        # the other games carry their own copy of the graphics layer (2026-11-30: Wonder's and Mario Kart World's had the
+        # same gap, ported from games/totk 68c61df4); a copy with no pso_contribute sends no pipeline at all
+        copies = [p for p in sorted(TOTK.parent.glob('*/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m'))
+                  if not p.parents[2].is_symlink() and 'static void pso_contribute(' in p.read_text(errors='replace')]
+        self.assertGreaterEqual(len(copies), 3, [str(p) for p in copies])
+        for mtl in copies:
+            with self.subTest(game=mtl.parents[4].name):
+                text = mtl.read_text(errors='replace')
+                at = text.index('pso_user_record("C\\t%s\\n", cs->key)')
+                self.assertIn('pso_contribute_compute(cs->key)', text[at:at + 120])
+                # the header this copy includes: Fortune's Weave's is fefw_shader_contrib.h (after PR #2471)
+                named = re.search(r'#include "(\w*shader_contrib\.h)"', text)
+                header = named.group(1) if named else 'totk_shader_contrib.h'
+                self.assertIn('[line hasPrefix:@"C\\t"]', (mtl.parent / header).read_text(errors='replace'))
+
+    @unittest.skipUnless((TOTK.parent / 'oot/assets/shader_list.tsv').is_file(), 'needs the Ocarina of Time list')
+    def test_a_new_mesh_row_merges_into_ocarina_of_times_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'shader_list.tsv'
+            shutil.copy2(TOTK.parent / 'oot/assets/shader_list.tsv', path)
+            shared = collect_shaders.load_list('oot', path)
+            oot = collect_shaders.own_module('oot')
+            listed = next(oot.warm_row(line.rstrip('\n').split('\t')) for line in path.read_text().splitlines() if line.startswith('M\t'))
+            key = bytearray(bytes.fromhex(listed[2])); key[-1] ^= 0x01   # the same shaders (their bind states are known), another state
+            row = f'M\t{listed[1]}\t{key.hex()}'
+            meshes = sum(1 for r in shared.warm if r[0] == 'M')
+            items, dropped = contribution_items(row + '\n')
+            self.assertEqual(dropped, 0)
+            part = collect_shaders.merge_items('oot', items, {'oot': shared}, {})
+            self.assertEqual(part, 'oot 1 rows (1 new)')
+            self.assertEqual(sum(1 for r in shared.warm if r[0] == 'M'), meshes + 1)
 
 
 class OcarinaOfTimeListTests(unittest.TestCase):
@@ -417,6 +689,36 @@ class ListFileTests(unittest.TestCase):
                 self.assertIn('1 naming bind states the file does not give', part)
 
 
+class FileInputTests(unittest.TestCase):
+    """--file <game>=<path> (2026-11-18, user: "搜集 issue里的"): a contribution file at hand goes through the same merge as
+    the inbox's rows; auto takes the game whose keys hold most of its shaders, and the rows still go by owner."""
+
+    def rows(self, *keys):
+        return ''.join(f'V\t{k}\t{{"attr":{{}},"fout":{{}},"img":{{}},"tex":{{}}}}\n' for k in keys)
+
+    def test_auto_takes_the_game_holding_most_of_its_shaders(self):
+        a, b, c = 'a' * 64, 'b' * 64, 'c' * 64
+        keys = {'totk': {a, b}, 'botw': {c}}
+        self.assertEqual(collect_shaders.file_game(self.rows(a, b, c), keys), 'totk')
+        self.assertEqual(collect_shaders.file_game(self.rows(c), keys), 'botw')
+        self.assertIsNone(collect_shaders.file_game(self.rows(a, c), keys))          # as many: no default
+        self.assertIsNone(collect_shaders.file_game(self.rows('d' * 64), keys))      # no game holds any
+
+    def test_a_file_merges_like_the_inbox_and_an_unknown_game_is_left_out(self):
+        a = 'a' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'shader-list-contribution.txt'
+            path.write_text('# a player\'s file\n' + self.rows(a))
+            lists = lists_for(('totk', 'botw'))
+            keys = {'totk': set(), 'botw': set()}
+            with mock.patch.object(collect_shaders, 'GAMES', {g: collect_shaders.GAMES[g] for g in ('totk', 'botw')}):
+                lines = collect_shaders.merge_files([f'totk={path}', f'nope={path}'], lists, keys, {})
+        self.assertEqual(len(lists['totk'].variants), 1)
+        self.assertEqual(len(lists['botw'].variants), 0)
+        self.assertIn('(totk)', lines[0])
+        self.assertIn('no game (nope): left out', lines[1])
+
+
 class NoIssueRouteTests(unittest.TestCase):
     """User 2026-11-12: contributions come only through the apps' upload; nothing reads or asks for GitHub issues."""
 
@@ -427,6 +729,13 @@ class NoIssueRouteTests(unittest.TestCase):
         self.assertFalse((TOTK / 'scripts/collect_shader_issues.py').exists())
 
 
+def upload_copies():
+    """Every game's copy of the shader upload (totk_contrib_upload.h with totk_inbox_send). games/acnh's file of that name
+    holds only the site's identity for its board and screenshots: it sends no shaders, so it is none of these."""
+    return [c for c in sorted(TOTK.parent.glob('*/third_party/d2r_gfx/gfx/nvn/totk_contrib_upload.h'))
+            if 'totk_inbox_send(' in c.read_text()]
+
+
 class ShaderInboxScheduleTests(unittest.TestCase):
     """Every game's copy of the upload (user 2026-11-10): the question has no row threshold, one upload at each start,
     then one an hour."""
@@ -434,7 +743,7 @@ class ShaderInboxScheduleTests(unittest.TestCase):
     def test_every_copy_asks_without_rows_and_uploads_at_start_then_on_a_timer(self):
         # The three Zelda games (games/totk: TotK and BotW; games/oot) send every half hour (user 2026-11-11: "开机和半小时间隔"),
         # the other games every hour.
-        copies = sorted(TOTK.parent.glob('*/third_party/d2r_gfx/gfx/nvn/totk_contrib_upload.h'))
+        copies = upload_copies()
         self.assertGreaterEqual(len(copies), 7)
         for copy in copies:
             text = copy.read_text()
@@ -490,6 +799,62 @@ class ShaderInboxUploadTests(unittest.TestCase):
         finally:
             server.stdin.close(); server.wait(timeout=30); server.stdout.close()
 
+    def test_the_upload_names_the_key_rule_the_file_was_written_with(self):
+        # 2026-11-25: the inbox had only the app's build to tell a Switch 2 row's key rule by, and 1,812 Bananza rows waited
+        # there because the build was no commit. The file names the rule its rows were written with, the upload sends it,
+        # and the inbox's export pairs it with the build (what the merge reads: collect_shaders.sent_under).
+        with self.bananza() as (run, path, exported):
+            self.assertEqual(run('claim-write').returncode, 0)
+            self.assertIn(f'# Shader key rule: {collect_shaders.KEY_RULE}', path.read_text().splitlines(),
+                          'the rule Bananza and Pokopia name their shaders by is the one the lists and seeds use')
+            self.assertEqual(run('claim-send').stdout.strip(), '1')
+            rows = exported()
+            self.assertEqual([r['sources'] for r in rows], [[['dev', collect_shaders.KEY_RULE]]])
+            self.assertEqual(collect_shaders.sent_under(rows[0], None), {'yes'}, 'placed without asking git about "dev"')
+
+    def test_a_file_from_before_the_rule_line_names_its_rule_once_the_upload_has_emptied_it(self):
+        # Every install had such a file when the line came. Its rows go without a rule (any app may have written them);
+        # once the upload has taken them all, the rows this app writes from then on are of its rule, and say so.
+        old, row = f'V\t{"a" * 64}\t{{}}', ContributionOwnerTests.ROW
+        with self.bananza() as (run, path, exported):
+            path.write_text(f'# header\n# Inbox game: dkb\n{old}\n')
+            self.assertEqual(run('claim-send').stdout.strip(), '1')
+            lines = path.read_text().splitlines()
+            self.assertEqual(lines, ['# header', '# Inbox game: dkb', f'# Shader key rule: {collect_shaders.KEY_RULE}'])
+            self.assertEqual(run('claim-write').returncode, 0)
+            self.assertEqual(run('claim-send').stdout.strip(), '1')
+            self.assertEqual(path.read_text().splitlines(), lines, 'named once, whatever is retired later')
+            self.assertEqual({r['body']: r['sources'] for r in exported()},
+                             {old: [['dev', None]], row: [['dev', collect_shaders.KEY_RULE]]})
+
+    @contextlib.contextmanager
+    def bananza(self):
+        """The inbox on 127.0.0.1 and the upload built as Bananza's (a Switch 2 game: GAME_NS2, id dkb):
+        (run(mode) of owner_probe on the file, the file, exported() = the rows the inbox would export)."""
+        server = subprocess.Popen(['node', str(INBOX / 'test/local-server.js')], cwd=INBOX, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True)
+        try:
+            port = int(server.stdout.readline().split()[1])
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                probe = tmp / 'owner-probe'
+                build = subprocess.run(['xcrun', 'clang', '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-DGAME_NS2=1',
+                                        '-DGAME_INBOX_ID="dkb"', '-DTOTK_GAME_VERSION="v458752"',
+                                        f'-DTOTK_CONTRIB_INBOX="http://127.0.0.1:{port}/v1/contrib"',
+                                        f'-I{TOTK}/third_party/d2r_gfx/gfx/nvn', str(TOTK / 'tests/shader_contrib/owner_probe.m'),
+                                        '-framework', 'Foundation', '-o', str(probe)], capture_output=True, text=True)
+                self.assertEqual(build.returncode, 0, build.stderr[-600:])
+                path = tmp / 'shader-list-contribution.txt'
+                env = {k: v for k, v in os.environ.items() if not k.startswith('TOTK_')}
+
+                def exported():
+                    with urllib.request.urlopen(f'http://127.0.0.1:{port}/admin/rows?game=dkb', timeout=30) as reply:
+                        return json.loads(reply.read())['data']['rows']
+                yield (lambda mode: subprocess.run([str(probe), mode, str(path)], capture_output=True, text=True, env=env,
+                                                   timeout=120), path, exported)
+        finally:
+            server.stdin.close(); server.wait(timeout=30); server.stdout.close()
+
     def test_without_an_answer_the_rows_stay(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -521,13 +886,43 @@ class OneContributionFilePerGameTests(unittest.TestCase):
         self.assertGreaterEqual(len(starts), 8)
         for path in starts:
             self.assertIn('totk_inbox_claim(', path.read_text(), f'{path}: sets the contribution file without claiming it')
-        odyssey = (TOTK.parent / 'odyssey/runtime/settings_panel.h').read_text()   # its launcher is C: the panel claims it
+        odyssey = (TOTK.parent / 'odyssey/runtime/settings_game.h').read_text()   # its launcher is C: the panel's restore claims it
         self.assertIn('totk_inbox_start(totk_inbox_claim(totk_contrib_path())', odyssey)
 
     def test_no_launcher_gives_every_other_game_one_file(self):
         shared = re.compile(r'strcmp\(GAME_FOLDER, "\w+"\) \? @"shader-list-contribution[^"]*"\s*: @"shader-list-contribution')
         for launcher in sorted(TOTK.parent.glob('*/app/launcher.m')):
             self.assertIsNone(shared.search(launcher.read_text()), f'{launcher}: one contribution file for several games')
+
+
+@unittest.skipUnless((INBOX / 'lib/validate.js').is_file(), 'needs the shader inbox checkout (SHADER_INBOX_DIR)')
+class InboxKnowsEveryGameTests(unittest.TestCase):
+    """The inbox takes a game's rows only under an id in its lib/validate.js GAMES ("unknown game", HTTP 400 otherwise), and
+    the board and the screenshot wall check the same list. 2026-11-22: Mario Kart 8 Deluxe (games/mk8dx) and Red Dead
+    Redemption (games/rdr) report as "mk8dx" / "rdr", which the inbox did not list, so every upload of theirs was refused;
+    Shredder's Revenge ("tmnt") the same, so its export failed in each merge."""
+
+    @staticmethod
+    def inbox_games():
+        text = (INBOX / 'lib/validate.js').read_text()
+        body = re.search(r'export const GAMES = Object\.freeze\(new Set\(\[(.*?)\]\)\)', text, re.S)
+        return set(re.findall(r"'(\w+)'", body.group(1)))
+
+    def test_every_id_a_game_reports_is_one_the_inbox_takes(self):
+        reported = {}
+        for path in sorted(TOTK.parent.glob('*/runtime/game_version.h')) + upload_copies():
+            for game in re.findall(r'#define GAME_INBOX_ID "(\w+)"', path.read_text()):
+                reported.setdefault(game, path)
+        self.assertGreaterEqual(len(reported), 8)
+        known = self.inbox_games()
+        for game, path in sorted(reported.items()):
+            with self.subTest(game=game):
+                self.assertIn(game, known, f'{path} reports as "{game}": add it to {INBOX}/lib/validate.js GAMES and deploy')
+
+    def test_every_game_the_merge_reads_is_one_the_inbox_takes(self):
+        sys.path.insert(0, str(TOTK / 'scripts'))
+        import collect_shaders
+        self.assertLessEqual(set(collect_shaders.TITLES), self.inbox_games())
 
 
 @unittest.skipUnless(shutil.which('xcrun'), 'needs the Xcode command line tools')
@@ -546,7 +941,7 @@ class ContributionOwnerTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.probes = {}
-        for copy in sorted(TOTK.parent.glob('*/third_party/d2r_gfx/gfx/nvn/totk_contrib_upload.h')):
+        for copy in upload_copies():
             game = copy.relative_to(TOTK.parent).parts[0]
             out = Path(cls.tmp.name) / f'probe-{game}'
             build = subprocess.run(['xcrun', 'clang', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
@@ -610,6 +1005,74 @@ class ContributionOwnerTests(unittest.TestCase):
                 self.assertEqual(path.read_text(), text)
                 self.assertIn('nothing is written', run.stderr)
 
+    # The copies built as a Switch 2 game (GAME_NS2 in GAME_DEFINES): its shader keys follow a named rule (nvn_ctl.h
+    # NVN2_KEY_RULE), and its file says which (user 2026-11-25: "123 做"). A row is written under the app's rule and may be
+    # sent by a later app of another: only the file knows the rule of its rows.
+    RULES = {'oot': 'nvn2-ctl48-zero-30'}
+    RULE_LINE = '# Shader key rule: '
+
+    def test_a_new_file_names_the_rule_of_its_keys_when_the_rule_has_a_name(self):
+        self.assertTrue(set(self.RULES) <= set(self.probes))
+        for game in self.probes:
+            with self.subTest(game=game), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'shader-list-contribution.txt'
+                self.assertEqual(self.run_probe(game, 'claim-write', str(path)).returncode, 0)
+                named = [line for line in path.read_text().splitlines() if line.startswith(self.RULE_LINE)]
+                self.assertEqual(named, [self.RULE_LINE + self.RULES[game]] if game in self.RULES else [])
+            if game not in self.RULES:   # nor from the environment it was started in (a Switch 2 game's launcher before it)
+                with self.subTest(game=game, inherited=True), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / 'shader-list-contribution.txt'
+                    run = self.run_probe(game, 'claim-write', str(path), env={'TOTK_CONTRIB_KEY_RULE': 'nvn2-of-another-game'})
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertNotIn(self.RULE_LINE, path.read_text())
+
+    def test_a_file_of_another_key_rule_moves_aside_unsent(self):
+        for game in self.RULES:
+            with self.subTest(game=game), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'shader-list-contribution.txt'
+                path.write_text(f'# header\n# Inbox game: {game}\n{self.RULE_LINE}nvn2-an-older-rule\nV\t{"a" * 64}\t{{}}\n')
+                done = Path(tmp) / '.shader-list-contribution.txt.done'; done.write_text(f'V\t{"b" * 64}\t{{}}\n')
+                run = self.run_probe(game, 'claim-write', str(path))
+                self.assertEqual(run.returncode, 0, run.stderr)
+                aside = [p for p in Path(tmp).iterdir() if p.name.startswith('shader-list-contribution.txt.')]
+                self.assertEqual([p.name.rsplit('-', 2)[0] for p in aside], ['shader-list-contribution.txt.rule-nvn2-an-older-rule'])
+                self.assertIn('a' * 64, aside[0].read_text())
+                self.assertTrue((Path(tmp) / f'.{aside[0].name}.done').is_file(), 'its done file names the old rule\'s keys too')
+                lines = path.read_text().splitlines()
+                self.assertIn(self.RULE_LINE + self.RULES[game], lines)
+                self.assertEqual([line for line in lines if not line.startswith('#')], [self.ROW])
+
+    def test_a_file_from_before_the_rule_line_keeps_its_rows_and_takes_the_line_once_it_holds_none(self):
+        for game in self.RULES:
+            with self.subTest(game=game), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'shader-list-contribution.txt'
+                old = f'V\t{"a" * 64}\t{{}}'
+                path.write_text(f'# header\n# Inbox game: {game}\n{old}\n')   # rows of a rule nothing names: they go without one
+                self.assertEqual(self.run_probe(game, 'claim-write', str(path)).returncode, 0)
+                lines = path.read_text().splitlines()
+                self.assertEqual([line for line in lines if not line.startswith('#')], [old, self.ROW])
+                self.assertFalse(any(line.startswith(self.RULE_LINE) for line in lines), 'not every row is of this rule')
+                self.assertEqual([p.name for p in Path(tmp).iterdir()], [path.name], 'nothing moved aside')
+                path.write_text(f'# header\n# Inbox game: {game}\n')   # every row sent since: the file is this rule's from now on
+                self.assertEqual(self.run_probe(game, 'claim-write', str(path)).returncode, 0)
+                lines = path.read_text().splitlines()
+                self.assertEqual(lines.count(self.RULE_LINE + self.RULES[game]), 1)
+                self.assertEqual([line for line in lines if not line.startswith('#')], [self.ROW])
+                self.assertEqual(self.run_probe(game, 'claim', str(path)).returncode, 0)
+                self.assertEqual(path.read_text().splitlines().count(self.RULE_LINE + self.RULES[game]), 1, 'named once')
+
+    def test_the_game_writes_nothing_to_a_file_of_another_key_rule(self):
+        for game in self.RULES:
+            with self.subTest(game=game), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'shader-list-contribution.txt'
+                text = f'# Inbox game: {game}\n{self.RULE_LINE}nvn2-an-older-rule\n'
+                path.write_text(text)
+                run = self.run_probe(game, 'write', str(path), env={'TOTK_CONTRIB_GAME_ID': game,
+                                                                    'TOTK_CONTRIB_KEY_RULE': self.RULES[game]})
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(path.read_text(), text)
+                self.assertIn('nothing is written', run.stderr)
+
     def test_the_upload_sends_no_other_games_file(self):
         for game in self.probes:
             for owner in ('someothergame', None):
@@ -622,3 +1085,17 @@ class ContributionOwnerTests(unittest.TestCase):
                     self.assertEqual(run.stdout.strip(), '0')
                     self.assertIn('not sent', run.stderr)
                     self.assertEqual(path.read_text(), text)
+
+
+class CiHistoryTests(unittest.TestCase):
+    """2026-12-01: two ShaderInboxTests read older commits (collect_shaders.older_rule_keys, the senders' builds) and failed on
+    every CI run from 5a0c896f on, because actions/checkout takes one commit unless told otherwise. Every checkout of the
+    source tests takes the whole history."""
+
+    def test_the_source_tests_check_out_the_whole_history(self):
+        workflow = (TOTK.parents[1] / '.github/workflows/tests.yml').read_text()
+        source = workflow.split('\n  source:\n', 1)[1].split('\n  launcher-distribution:\n', 1)[0]
+        checkouts = re.findall(r'- uses: actions/checkout@[^\n]*\n((?: {8,}[^\n]*\n)*)', source)
+        self.assertTrue(checkouts, 'the source job checks the repository out')
+        for step in checkouts:
+            self.assertRegex(step, r'\n\s+fetch-depth: 0\n', 'the source tests need older commits: fetch-depth: 0')

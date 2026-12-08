@@ -25,10 +25,10 @@
 #include "../runtime/game_version.h"
 #include "../runtime/controller_map.h"
 #include "../runtime/runtime.h"
+#include "../runtime/autoload.h"   /* runtime_autoload_marker: back into the save after 重启游戏 */
 #include "../third_party/d2r_gfx/gfx/nvn/include/totk_ui_lang.h"
 #include "../third_party/d2r_gfx/gfx/nvn/totk_shader_contrib.h"
 #include "../third_party/d2r_gfx/gfx/nvn/totk_contrib_upload.h"
-#include "auto_update.h"
 
 static void show_error(NSString *detail) {
     NSAlert *alert = [NSAlert new];
@@ -170,6 +170,61 @@ static BOOL make_dir(NSString *path) {
     return [NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
 }
 
+static BOOL path_is_inside_bundle(const char *path, const char *bundle) {
+    size_t len = strlen(bundle);
+    return !strncmp(path, bundle, len) && (!path[len] || path[len] == '/');
+}
+
+static BOOL prepare_external_save(BOOL *active, NSString **errorOut) {
+    *active = NO;
+    const char *raw = getenv("DM_SAVE");
+    if (!raw || !*raw) return YES;
+    if (raw[0] != '/') {
+        if (errorOut) *errorOut = @"DM_SAVE must be an absolute directory path.";
+        return NO;
+    }
+    char normalized[1024];
+    if (snprintf(normalized, sizeof normalized, "%s", raw) >= 1016) {
+        if (errorOut) *errorOut = @"DM_SAVE path is too long.";
+        return NO;
+    }
+    size_t len = strlen(normalized);
+    while (len > 1 && normalized[len - 1] == '/') normalized[--len] = 0;
+    for (const char *p = normalized + 1; *p;) {
+        const char *slash = strchr(p, '/');
+        size_t seg = slash ? (size_t)(slash - p) : strlen(p);
+        if (seg == 2 && p[0] == '.' && p[1] == '.') {
+            if (errorOut) *errorOut = @"DM_SAVE must not contain '..' path segments.";
+            return NO;
+        }
+        p = slash ? slash + 1 : p + seg;
+    }
+    char bundleResolved[PATH_MAX];
+    const char *bundlePath = NSBundle.mainBundle.bundlePath.fileSystemRepresentation;
+    const char *bundle = (bundlePath && realpath(bundlePath, bundleResolved)) ? bundleResolved : bundlePath;
+    if (bundle && path_is_inside_bundle(normalized, bundle)) {
+        if (errorOut) *errorOut = @"DM_SAVE must be outside the app bundle.";
+        return NO;
+    }
+    char probe[1024], resolved[PATH_MAX];
+    memcpy(probe, normalized, len + 1);
+    for (;;) {
+        if (realpath(probe, resolved)) {
+            if (bundle && path_is_inside_bundle(resolved, bundle)) {
+                if (errorOut) *errorOut = @"DM_SAVE must be outside the app bundle.";
+                return NO;
+            }
+            break;
+        }
+        char *slash = strrchr(probe, '/');
+        if (!slash || slash == probe) break;
+        *slash = 0;
+    }
+    setenv("DM_SAVE", normalized, 1);
+    *active = YES;
+    return YES;
+}
+
 /* build_app.py --mac-game-data library: the app carries no RomFS image. A folder holds it when its romfs.bin (in it, or in
    <folder>/<version>) has the size the build pinned (romfs-config.txt) and a romfs.sha256 beside it, if any, names the
    pinned image: the build copies to romfs.bin.partial first, so a romfs.bin of the full size is a complete copy. Its hash
@@ -225,91 +280,9 @@ static NSString *game_data_ask(NSArray<NSString *> *looked, unsigned long long s
     }
 }
 
-/* The Update page's two requests (auto_update.h), each in a cut-off copy of the launcher the game starts. */
-static NSString *update_folder(void) { return [mng_update_data() stringByAppendingPathComponent:@"update"]; }
-static NSString *update_info(NSString *key) { id v = [NSBundle.mainBundle objectForInfoDictionaryKey:key]; return [v isKindOfClass:NSString.class] ? v : nil; }
-static int update_check_run(void) {
-    if (mng_update_held() || !mng_update_data()) return 0;
-    int lock = mng_update_lock(update_folder()); if (lock < 0) return 0;
-    mng_update_check(update_folder(), update_info(@"MNGSourceRepo"), update_info(@"MNGSourceCommit"));
-    close(lock); return 0;
-}
-/* The Update button: check first, so a game is closed only for an update that can go in; then close it (as the window's
-   close does, saves written: the runtime's command file), wait for it, update with a small window saying so, and start
-   the game again. An update that cannot go in says why and how to do it by hand. */
-static void update_say(NSString *text, BOOL problem) {
-    NSAlert *alert = [NSAlert new]; alert.alertStyle = problem ? NSAlertStyleWarning : NSAlertStyleInformational;
-    alert.messageText = problem ? @(TOTK_UI("更新没有成功", "The update did not work")) : @(GAME_NAME);
-    alert.informativeText = text; [alert addButtonWithTitle:@"OK"]; [NSApp activateIgnoringOtherApps:YES]; [alert runModal];
-}
-static NSString *update_by_hand(void) {
-    NSString *repo = update_info(@"MNGSourceRepo") ?: @(TOTK_UI("你的项目文件夹", "your checkout"));
-    return [NSString stringWithFormat:@(TOTK_UI("请自己更新代码再重新编译：在 %@ 里运行 git pull，然后 python3.14 update_runtime.py \"%@\"（打不过就用 build_app.py 重新打包）。",
-                                               "Please update the code and build again yourself: run git pull in %@, then python3.14 update_runtime.py \"%@\" (or build the app again with build_app.py).")),
-            repo, NSBundle.mainBundle.bundlePath];
-}
-/* Each step of the install, in update/update.log after update_runtime.py's output. */
-static void update_note(NSString *folder, NSString *what) {
-    NSString *line = [NSString stringWithFormat:@"[update %@] %@\n", [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle], what];
-    FILE *f = fopen([folder stringByAppendingPathComponent:@"update.log"].fileSystemRepresentation, "a"); if (f) { fputs(line.UTF8String, f); fclose(f); }
-}
-static int update_install_run(pid_t game) {
-    if (mng_update_held() || !mng_update_data()) return 0;
-    NSString *folder = update_folder();
-    int lock = mng_update_lock(folder); if (lock < 0) return 0;
-    NSString *repo = update_info(@"MNGSourceRepo"), *commit = update_info(@"MNGSourceCommit");
-    if (![mng_update_check(folder, repo, commit)[@"state"] isEqual:@"behind"]) { close(lock); return 0; }   /* the page says why */
-    NSMutableDictionary *closing = [[NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"status.json"]] options:0 error:nil] mutableCopy];
-    [NSFileManager.defaultManager removeItemAtPath:[folder stringByAppendingPathComponent:@"update.log"] error:nil];   /* this install's log */
-    closing[@"state"] = @"closing"; mng_update_write(folder, closing);
-    update_note(folder, [NSString stringWithFormat:@"closing the game (pid %d) to update to %@", (int)game, closing[@"to"]]);
-    const char *commands = getenv("TOTK_INPUT_FILE");
-    if (game > 0 && commands) {
-        FILE *f = fopen(commands, "a"); if (f) { fputs("close\n", f); fclose(f); }
-        int kq = kqueue(); struct kevent ev; EV_SET(&ev, game, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-        if (kq >= 0 && !kevent(kq, &ev, 1, NULL, 0, NULL)) while (kevent(kq, NULL, 0, &ev, 1, NULL) < 0 && errno == EINTR) {}
-        if (kq >= 0) close(kq);
-    }
-    update_note(folder, @"the game has closed; updating");
-    [NSApplication sharedApplication]; NSApp.activationPolicy = NSApplicationActivationPolicyRegular; [NSApp activateIgnoringOtherApps:YES];
-    __block NSWindow *window = nil; __block NSString *state = nil;
-    void (^installing)(NSString *, NSInteger) = ^(NSString *to, NSInteger total) {
-        window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 96) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
-        window.title = @GAME_NAME; window.releasedWhenClosed = NO;
-        NSString *what = [NSString stringWithFormat:@(TOTK_UI("正在更新到 %@（%ld 个新提交），需要几分钟，完成后自动打开游戏",
-                                                              "Updating to %@ (%ld new commits), a few minutes; the game opens when it is done")), to, (long)total];
-        NSTextField *label = [NSTextField wrappingLabelWithString:what]; label.frame = NSMakeRect(20, 42, 380, 40); [window.contentView addSubview:label];
-        NSProgressIndicator *bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 18, 380, 16)];
-        bar.indeterminate = YES; bar.style = NSProgressIndicatorStyleBar; [window.contentView addSubview:bar]; [bar startAnimation:nil];
-        [window center]; [window makeKeyAndOrderFront:nil];
-    };
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *s = mng_update_install(folder, repo, NSBundle.mainBundle.bundlePath, commit, update_info(@"MNGBuildPython"), update_info(@"MNGWorkFolder"),
-                                         ^(NSString *to, NSInteger total) { dispatch_async(dispatch_get_main_queue(), ^{ installing(to, total); }); });
-        dispatch_async(dispatch_get_main_queue(), ^{ state = s; });
-    });
-    while (!state) {   /* the window drawn and macOS never seeing the launcher hang */
-        for (NSEvent *e; (e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:0.1] inMode:NSDefaultRunLoopMode dequeue:YES]);) [NSApp sendEvent:e];
-    }
-    [window close];
-    close(lock);
-    update_note(folder, [@"the update ended: " stringByAppendingString:state]);
-    if (![state isEqualToString:@"updated"]) {
-        NSDictionary *d = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"status.json"]] options:0 error:nil];
-        NSString *why = [d[@"detail"] isKindOfClass:NSString.class] && [d[@"detail"] length] ? d[@"detail"] : @"";
-        update_say([NSString stringWithFormat:@"%@%@%@", why, why.length ? @"\n\n" : @"", update_by_hand()], YES);
-    }
-    NSTask *open = [NSTask new]; open.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];   /* -n: this launcher is the app too */
-    open.arguments = @[@"-n", NSBundle.mainBundle.bundlePath]; BOOL opened = [open launchAndReturnError:nil]; [open waitUntilExit];
-    update_note(folder, [NSString stringWithFormat:@"opening the game again: %@", opened && !open.terminationStatus ? @"done" : @"failed"]);
-    return 0;
-}
-
 /* Returns -1 with *boot set to the arguments the game boots with (rewritten folder, "boot"), or the status to exit with. */
 int runtime_app_launch(int argc, char **argv, char ***boot) {
     @autoreleasepool {
-        if (argc > 1 && !strcmp(argv[1], "--update-check")) return update_check_run();   // the Update page (auto_update.h)
-        if (argc > 2 && !strcmp(argv[1], "--update-install")) return update_install_run((pid_t)atoi(argv[2]));
         NSString *root = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"totk"];
         NSString *binary = [root stringByAppendingPathComponent:@"rewritten/" TOTK_GAME_DIR "/main.patched.bin"];   // the game's code
         /* --check (build_app.py, once after packaging): only look that the game is there and exit. The first run of a new
@@ -359,6 +332,12 @@ int runtime_app_launch(int argc, char **argv, char ***boot) {
             }
         }
 #endif
+        BOOL hasExternalSave = NO;
+        NSString *saveError = nil;
+        if (!prepare_external_save(&hasExternalSave, &saveError)) {
+            show_error(saveError);
+            return 1;
+        }
         if (chdir(root.fileSystemRepresentation) != 0) {   // the game reads its data relative to this folder
             show_error(@"Cannot open the game folder inside the app.");
             return 1;
@@ -412,10 +391,12 @@ int runtime_app_launch(int argc, char **argv, char ***boot) {
         setenv("TOTK_NATIVE_DIR", [root stringByAppendingPathComponent:@"build"].fileSystemRepresentation, 1);
         /* Save sync (runtime/cloud_save.m): the folder the player chose in the app menu (runtime/frontend.m) or in
            cloud_folder_offer, which asks at a start that has none. TOTK_CLOUD_SAVE_DIR wins over it; 0 = off. */
-        NSUserDefaults *sync = [[NSUserDefaults alloc] initWithSuiteName:@RUNTIME_SAVE_SYNC_DEFAULTS];
-        NSString *chosen = [sync stringForKey:@"TOTK_CLOUD_SAVE_FOLDER"];
-        if (!getenv("TOTK_CLOUD_SAVE_DIR") && !getenv("TOTK_CLOUD_SAVE_FOLDER") && !chosen.length) chosen = cloud_folder_offer(sync);
-        if (!getenv("TOTK_CLOUD_SAVE_DIR") && chosen.length) setenv("TOTK_CLOUD_SAVE_FOLDER", chosen.fileSystemRepresentation, 0);
+        if (!hasExternalSave) {
+            NSUserDefaults *sync = [[NSUserDefaults alloc] initWithSuiteName:@RUNTIME_SAVE_SYNC_DEFAULTS];
+            NSString *chosen = [sync stringForKey:@"TOTK_CLOUD_SAVE_FOLDER"];
+            if (!getenv("TOTK_CLOUD_SAVE_DIR") && !getenv("TOTK_CLOUD_SAVE_FOLDER") && !chosen.length) chosen = cloud_folder_offer(sync);
+            if (!getenv("TOTK_CLOUD_SAVE_DIR") && chosen.length) setenv("TOTK_CLOUD_SAVE_FOLDER", chosen.fileSystemRepresentation, 0);
+        }
         /* Player mods (runtime/romfs.c): <data>/mods/<version>/manifest.tsv, when present. With no controller connected at
            start, <data>/mods/<version>-keyboard takes its place when it holds a manifest (keyboard key icons in the prompts:
            scripts/make_button_icons.py --style keyboard or azerty). The fonts are read once, so it holds for the session. */
@@ -438,6 +419,10 @@ int runtime_app_launch(int argc, char **argv, char ***boot) {
         /* The commit the app was built from (build_app.py MNGSourceCommit): the HUD box shows it (runtime/frontend.m). */
         NSString *commit = [NSBundle.mainBundle objectForInfoDictionaryKey:@"MNGSourceCommit"];
         if ([commit isKindOfClass:NSString.class] && commit.length) setenv("TOTK_SOURCE_COMMIT", commit.UTF8String, 1);
+        /* The MNG Launcher that built or last updated the app (build_app.py MNGLauncherVersion): before the commit in the
+           HUD box's build line (shared/runtime/hud_box.h hud_build_text). */
+        NSString *builder = [NSBundle.mainBundle objectForInfoDictionaryKey:@"MNGLauncherVersion"];
+        if ([builder isKindOfClass:NSString.class] && builder.length) setenv("TOTK_LAUNCHER_VERSION", builder.UTF8String, 1);
         NSString *contrib = totk_inbox_claim(env_or("TOTK_SHADER_CONTRIB", contrib_file(data)));   // this game's file only
         setenv("TOTK_SHADER_CONTRIB", contrib.fileSystemRepresentation, 1);
         { const char *seed = getenv("TOTK_SHADER_SEED_DIR");   // what this app serves leaves the file before the reminder counts it
@@ -448,6 +433,7 @@ int runtime_app_launch(int argc, char **argv, char ***boot) {
         //   named first: the uploads below send the board's id with the rows (totk_inbox_board_id)
         totk_inbox_start(contrib, @"mac");   // the player chose "Contribute shaders": sent while playing
         unsetenv("TOTK_AUTOLOAD");   // the game starts at its title screen, as on the console
+        runtime_autoload_marker([profile.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"autoload-once"].fileSystemRepresentation);   // but after 重启游戏 (the 角色替换 page) it goes back into the newest save (the marker beside the profile it wrote)
         /* runtime command channel (runtime/input.c): echo "shot ~/Desktop/shot.png" >> "<data>/input.txt" */
         { NSString *cmds = env_or("TOTK_INPUT_FILE", [data stringByAppendingPathComponent:@"input.txt"]);
           FILE *cf = fopen(cmds.fileSystemRepresentation, "w"); if (cf) fclose(cf);
@@ -487,7 +473,6 @@ int runtime_app_launch(int argc, char **argv, char ***boot) {
             dup2(fileno(lf), STDERR_FILENO);
             fclose(lf);
         }
-        setenv("TOTK_UPDATE_LAUNCHER", NSBundle.mainBundle.executablePath.fileSystemRepresentation, 1);
         static char *arguments[4] = {NULL, "rewritten/" TOTK_GAME_DIR, "boot", NULL};
         arguments[0] = argv[0];
         *boot = arguments;

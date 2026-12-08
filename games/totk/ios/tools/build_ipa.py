@@ -5,17 +5,21 @@ shader list and the add-on content beside the RomFS)."""
 import argparse, json, os, plistlib, shutil, struct, subprocess, sys, time, zlib
 from pathlib import Path
 from compile_seed import METAL_FLAGS, seed_flags
-from device_pipelines import SCHEMA, connected_gpus, seed_check
+from device_pipelines import device_gpus, make as make_device_pipelines, seed_check
 from xcode_dir import developer_dir
 import settings_strings
 
-def settings_without_totk(root):
-    """The pane for Breath of the Wild, in place: every row Root.plist marks TOTKApp=totk (its picture modes and scene
-    sizes, the custom picture tier, MetalFX, and the aspect-ratio row, whose key means ultrawide in Breath of the Wild),
-    and any group they leave empty. The Full HD switch stays: botw_pane describes it for Breath of the Wild and adds
-    its docked scene row. The mark sits on the row itself, so this list is not kept
-    a second time here; tests/test_ios_packaging.py checks that every marked row is gone from the pane."""
-    specs=[s for s in root['PreferenceSpecifiers'] if s.get('TOTKApp')!='totk']
+def pane_for(root, app):
+    """The pane for one app, in place: app is 'totk', 'botw' or 'ns2' (Bananza, Pokopia). A row Root.plist marks with
+    TOTKApp belongs to that app only, 'zelda' to Tears of the Kingdom, Breath of the Wild and Animal Crossing (the picture
+    profile and MetalFX, user 2026-11-17: the picture is chosen in the game; Animal Crossing's app is built from these
+    sources too, games/acnh/ios/tools/build_ipa.py, as Super Mario Odyssey's, Mario Kart 8 Deluxe's, Red Dead Redemption's and Pokémon Legends: Arceus's, user 2026-11-20 "塞尔达的 设置 都移植过来 要统一"); an unmarked
+    row is everyone's. Any
+    group the dropped rows leave empty goes too. tests/test_ios_packaging.py PicturePane checks the three panes."""
+    def mine(s):
+        mark=s.get('TOTKApp')
+        return mark is None or mark==app or (mark=='zelda' and app in ('totk','botw','acnh','odyssey','pla','mk8dx','p5r','aocx'))
+    specs=[s for s in root['PreferenceSpecifiers'] if mine(s)]
     kept=[]
     for i,s in enumerate(specs):
         if s.get('Type')=='PSGroupSpecifier':
@@ -38,24 +42,13 @@ def seed_fingerprint(seed, lists):
     return fp.hexdigest()
 
 def botw_pane(root):
-    """Breath of the Wild's pane, in place: the Full HD switch described for this game, its docked scene row right after
-    it (TOTK_BOTW_SCENE, game_patches_botw.c patch_render_phone: original is the Switch's 1600x900 scene upscaled into
-    the 1920x1080 canvas, HD the scene at 1920x1080; user 2026-11-01), then settings_without_totk."""
-    specs=root['PreferenceSpecifiers']
-    at=next(i for i,s in enumerate(specs) if s.get('Key')=='TOTK_DOCKED')
-    specs[at-1]['FooterText']=('開啟：遊戲的底座設定，輸出 1920×1080，畫面見下一行（原始 1600×900，和 Switch 底座一樣；高清 1920×1080，更清晰也更吃性能），'
-                               'iPad 預設開啟。關閉：手持 1280×720（內部 960×540），iPhone 預設。重新啟動遊戲後生效 · '
-                               'on: the game\'s docked settings, 1920×1080 output with the docked scene below (original: 1600×900, as the Switch '
-                               'docked; HD: 1920×1080, sharper and heavier), the iPad\'s default. Off: handheld 1280×720 (960×540 inside), '
-                               'the iPhone\'s default. Takes effect after relaunching the game')
-    specs.insert(at+1,{'Type':'PSMultiValueSpecifier','Key':'TOTK_BOTW_SCENE','TOTKPhone':True,'Title':'底座畫面 · Docked scene',
-                       'Titles':['原始 1600×900 · Original 1600×900','高清 1920×1080 · HD 1920×1080'],
-                       'Values':['1600x900','1920x1080'],'DefaultValue':'1600x900'})
-    return settings_without_totk(root)
+    """Breath of the Wild's pane: the picture profile and MetalFX, as Tears of the Kingdom's (the picture is chosen in the
+    game, user 2026-11-17)."""
+    return pane_for(root,'botw')
 
 def bananza_pane(root):
     """Bananza's own engine size; TOTK/BotW's docked presets describe other engines."""
-    root=settings_without_totk(root)
+    root=pane_for(root,'ns2')
     specs=root['PreferenceSpecifiers']
     at=next(i for i,s in enumerate(specs) if s.get('Key')=='TOTK_DOCKED')
     specs[at-1]['FooterText']=('輸入寬x高，例如 1280x720（720p）、960x540 或 1920x1080。'
@@ -65,6 +58,35 @@ def bananza_pane(root):
     specs[at]={'Type':'PSTextFieldSpecifier','Key':'TOTK_OUTPUT_RES','Title':'渲染分辨率 · Render resolution',
         'DefaultValue':'960x540','AutocapitalizationType':'None','AutocorrectionType':'No','KeyboardType':'ASCIICapable'}
     return root
+
+# The icon at one size, drawn with the system's AppKit through osascript (as MNG Launcher's tools/builder_app/
+# resize_icon.js; the work tree carries only this game's folder). sips writes through the user's temporary folder on the
+# system disk, which this Mac's build sandbox refuses: 2026-11-15 the iPad package stopped at "sips … Cannot write to
+# file /var/folders/…/T/…". tests/test_ios_icon_no_sips.py.
+RESIZE_ICON_JS = r"""ObjC.import('AppKit');
+function run(argv) {
+  var image = $.NSImage.alloc.initWithContentsOfFile(argv[0]);
+  if (image.isNil()) throw new Error('cannot read ' + argv[0]);
+  var n = parseInt(argv[1], 10);
+  var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, n, n, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+  rep.size = $.NSMakeSize(n, n);
+  var context = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext(context);
+  context.setImageInterpolation($.NSImageInterpolationHigh);
+  image.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, n, n), $.NSZeroRect, $.NSCompositingOperationCopy, 1.0);
+  context.flushGraphics;
+  $.NSGraphicsContext.restoreGraphicsState;
+  var data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+  if (!data.writeToFileAtomically(argv[2], false)) throw new Error('cannot write ' + argv[2]);
+  return '';
+}
+"""
+
+def png_icon(source, pixels, out, log, env):
+    script=Path(log).with_suffix('.js'); script.parent.mkdir(parents=True,exist_ok=True); script.write_text(RESIZE_ICON_JS)
+    run(['/usr/bin/osascript','-l','JavaScript',script,source,str(pixels),out],Path(out).parent,Path(log),env)
 
 def run(args, cwd, log, env):
     log.parent.mkdir(parents=True,exist_ok=True)
@@ -130,7 +152,7 @@ def configure_app_icon(tree, gen, project, logs, env, vision=False):
             appicon=catalog/'AppIcon.appiconset'; appicon.mkdir(parents=True); png=appicon/'icon-1024.png'
             (appicon/'Contents.json').write_text(json.dumps({'images':[{'filename':png.name,'idiom':'universal','platform':'ios','size':'1024x1024'}],'info':info}))
         (catalog/'Contents.json').write_text(json.dumps({'info':info}))
-        run(['sips','-s','format','png','-z','1024','1024',icon,'--out',png],tree,logs/'ios-icon.log',env)
+        png_icon(icon,1024,png,logs/'ios-icon.log',env)
         project=project.replace('      - path: Gen/embed.S\n','      - path: Gen/embed.S\n      - path: Gen/Assets.xcassets\n')
         project=project.replace('      CODE_SIGN_STYLE: Manual\n','      CODE_SIGN_STYLE: Manual\n      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon\n')
     return project
@@ -155,6 +177,12 @@ def seed_reusable(seed, source_hash, source_files, sdk):
             cached.get('ios_metallibs')==len(shaders) and cached.get('ios_sdk','iphoneos')==sdk and
             cached.get('ios_metal_flags')==seed_flags(sdk) and
             all((seed/(name.removesuffix('.metal')+'.metallib')).is_file() for name in shaders))
+
+def url_scheme(version):
+    """The URL scheme the game's app answers (Info.plist CFBundleURLTypes): the iPhone MNG Launcher (tools/ios_launcher,
+    Games.swift) sees the game installed and starts it through it. One per game, not per version: mng-totk, mng-botw,
+    mng-oot, mng-dkb, mng-pkp."""
+    return 'mng-'+('botw' if version.startswith('botw') else 'totk' if version in ('v0','v121','v143') else version)
 
 def main():
     p=argparse.ArgumentParser()
@@ -201,7 +229,7 @@ def main():
         define='GAME_DKB' if a.version=='dkb' else 'GAME_POKOPIA'
         project=project.replace('-I../build\n',f'-I../build -D{define}=1 -DGAME_NS2=1\n')
         root=plistlib.loads((settings/'Root.plist').read_bytes())
-        root=bananza_pane(root) if a.version=='dkb' else settings_without_totk(root)
+        root=bananza_pane(root) if a.version=='dkb' else pane_for(root,'ns2')
         (settings/'Root.plist').write_bytes(plistlib.dumps(root))
     elif botw:   # game_patches_botw.c instead of both Tears of the Kingdom files; GAME_BOTW for the runtime and the graphics layer
         project=project.replace('          - game_patches_botw.c','          - game_patches.c\n          - game_patches_v143.c')
@@ -210,6 +238,8 @@ def main():
         (settings/'Root.plist').write_bytes(plistlib.dumps(root))
     elif a.version=='v143': project=project.replace('          - loader.c','          - loader.c\n          - game_patches.c')
     else: project=project.replace('          - loader.c','          - loader.c\n          - game_patches_v143.c')
+    if not botw and not ns2:   # Tears of the Kingdom: its own rows and the Zelda ones, without Bananza's and Pokopia's
+        (settings/'Root.plist').write_bytes(plistlib.dumps(pane_for(plistlib.loads((settings/'Root.plist').read_bytes()),'totk')))
     settings_strings.localize(settings)   # after the game's own changes to the pane
     if not botw and not ns2 and a.version!='v0': project=project.replace('-I../build\n','-I../build -DTOTK_GAME_'+a.version.upper()+'=1\n')
     project=configure_app_icon(tree,gen,project,logs,env,vision)
@@ -252,7 +282,7 @@ def main():
     manifest['files']={n:known.get(n) or hashlib.sha256((seed/n).read_bytes()).hexdigest() for n in names}
     (seed/'seed-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     # Generate the app project with resolved identity and the embedded-segment linker flags.
-    env.update(TOTK_APP_NAME=a.app_name,TOTK_BUNDLE_ID=a.bundle_id)
+    env.update(TOTK_APP_NAME=a.app_name,TOTK_BUNDLE_ID=a.bundle_id,TOTK_URL_SCHEME=url_scheme(a.version))   # project.yml CFBundleURLTypes
     xcconfig=gen/'totk.xcconfig'
     frameworks=' '.join('-framework '+x for x in ['UIKit','Metal','MetalFX','Foundation','QuartzCore','ImageIO','CoreGraphics','CoreText','UniformTypeIdentifiers','CoreFoundation','AudioToolbox','GameController','CoreHaptics','CoreMotion','Photos','AVFAudio','Security'])
     # the start-up object as a file of its own (publish_ios_lib.sh: inside the archive nothing would pull it in)
@@ -287,7 +317,7 @@ def main():
                     (tree/f'extracted/{a.version}/romfs-patches-out',res/'romfs-patches-out'),
                     (tree/'extracted/firmware/shared-fonts',res/'shared-fonts')]:
         if src.is_dir(): copy_tree(src,dst)   # only the overlays and fonts this game actually has
-    if botw:   # the add-on content packs the build extracted (games/botw/scripts/extract_aoc_romfs.py), read through TOTK_AOC (main.m)
+    if botw or a.version=='dkb':   # the add-on content packs the build extracted (extract_aoc_romfs.py; Bananza: import_dump.py), read through TOTK_AOC (main.m)
         aoc=tree/f'extracted/{a.version}/aoc'
         for pack in sorted(aoc.iterdir()) if aoc.is_dir() else []:
             if (pack/'romfs.bin').is_file() and (pack/'runtime-index.bin').is_file():
@@ -306,55 +336,11 @@ def main():
          lists/'pso_title.tsv'],tree,logs/'shader-list.log',env)
     # The device's pipeline archive, compiled here (2026-10-29): the Mac game binary makes every pipeline of the lists from
     # the device seed's metallibs (pipeline-archive mode), device_pipelines.py compiles them for the device GPU with metal-tt
-    # into the seed (pipelines-<arch>-*). The first start then takes them from there instead of filling its own archive:
-    # Breath of the Wild 1.6.0 on an iPhone 14 spent 567.8 s on that before the title. Without a GPU to build for, the
-    # device fills it as before. Kept in build/ios-pipelines/<version>, so a build whose lists did not change is quick.
-    gpus=[]
-    for g in a.device_gpu or ['auto']:
-        if g=='auto':
-            found=connected_gpus(env)
-            for name,product,arch in found: print(f'pipelines: {name} ({product}) on the cable: '+(arch or 'GPU not known here, its first start fills them'))
-            if not found: print('pipelines: no iPhone / iPad on the cable, so its first start fills them (about 10 minutes); connect it, or --device-gpu <arch>')
-            gpus+=[arch for _,_,arch in found if arch]
-        elif g!='none': gpus.append(g)
-    gpus=sorted(set(gpus))
-    pipe_work=tree/f'build/ios-pipelines/{a.version}'
-    # Two runs of the Mac binary's mode: the first records the patched variants the runtime compiles from source
-    # (variant-scan/variants), device_pipelines.py --variants compiles them for the device into the seed, and the second
-    # makes every pipeline from the seed's libraries, those variants included. Both caches are kept between builds.
+    # into the seed (pipelines-<arch>-*); the ports' build does the same (build_port_ipa.py, device_pipelines.make).
+    gpus=device_gpus(a.device_gpu,env)
     lists_args=[lists/'pso_title.tsv',lists/'pso_list.tsv',seed/'pso_manifest.tsv']
-    # The pipelines are this runtime's descriptions too (vertex formats, blend, ...): a runtime that builds them otherwise
-    # makes them again (2026-11-03: the narrowed vertex formats, nvn_mtl.m vfmt_fit, were never seen, since the
-    # stamp held only the shaders and lists and the last runtime's descriptions were kept). The schema too (PR #1635).
-    want=hashlib.sha256(f'pipeline-schema:{SCHEMA}\0'.encode()+(seed/'seed-manifest.json').read_bytes()+(lists/'pso_list.tsv').read_bytes()
-                        +(lists/'pso_title.tsv').read_bytes()+host.read_bytes()).hexdigest()
-    # Under its own name: the game lock takes any totk-native* process for a game that does not use it (runtime/game_slot.c
-    # pid_is_game), and the player's game waited until this packaging step ended (2026-10-29). It is a tool, not a game.
-    tool=host.with_name('ios-pipeline-archive'); tool.unlink(missing_ok=True); clone(host,tool)
-    def mac_pipelines(folder,log):
-        stamp=folder/'seed.txt'
-        if not (stamp.is_file() and stamp.read_text().strip()==want): shutil.rmtree(folder,ignore_errors=True)   # pipelines of other shaders or lists
-        folder.mkdir(parents=True,exist_ok=True)
-        run([tool,rewritten,'pipeline-archive',*lists_args],tree,logs/log,dict(env,TOTK_SHADER_CACHE=str(folder),TOTK_SHADER_SEED_DIR=str(seed),TOTK_DEBUG_LOG='1'))
-        stamp.write_text(want+'\n')
-    t0=time.time()
-    if gpus:   # without the last build's variant libraries, so the first run compiles and records every variant it meets
-        for p in seed.glob('variant-*'): p.unlink()
-        mac_pipelines(pipe_work/'variant-scan','device-pipelines-scan.log')
-    run([sys.executable,ios/'tools/device_pipelines.py','--variants',pipe_work/('variant-scan/variants' if gpus else 'none'),'--seed',seed,'--cache',pipe_work,
-         '--sdk',sdk_name],tree,logs/'device-variants.log',env)
-    if gpus:
-        v=json.loads((logs/'device-variants.log').read_text().strip().splitlines()[-1])
-        mac_pipelines(pipe_work/'mac-cache','device-pipelines-mac.log')
-        print(f"pipelines: made on the Mac in {time.time()-t0:.0f} s, with {v['variants']} variants compiled for the device ({v['compiled']} new, "
-              f"{v['failed']} failed); compiling them for {', '.join(gpus)}",flush=True)
-    t0=time.time()
-    run([sys.executable,ios/'tools/device_pipelines.py','--mac',pipe_work/'mac-cache/pipelines','--seed',seed,'--cache',pipe_work,'--sdk',sdk_name,
-         *[x for g in gpus for x in ('--arch',g)]],tree,logs/'device-pipelines.log',env)
-    if gpus:
-        done=json.loads((logs/'device-pipelines.log').read_text().strip().splitlines()[-1])
-        for r in done['archs']: print(f"pipelines: {r['arch']}: {r['pipelines']} ({r['compiled']} compiled, {r['kept']} kept from earlier builds, "
-                                      f"{r['failed']} failed) in {time.time()-t0:.0f} s; {done['library from source']} still use shaders the device compiles itself")
+    make_device_pipelines(gpus,host,rewritten,lists_args,[seed/'seed-manifest.json',lists/'pso_list.tsv',lists/'pso_title.tsv',host],
+                          seed,tree/f'build/ios-pipelines/{a.version}',sdk_name,run,tree,logs,env,clone)
     # What the device reads: the seed and the two lists. With --image-outside it goes beside the app (<out>-shader-seed),
     # for install_device.py to put into Documents/GameData once per content (main.m); unchanged content is not copied again.
     fingerprint=seed_fingerprint(seed,lists)

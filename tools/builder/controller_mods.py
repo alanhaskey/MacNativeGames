@@ -9,12 +9,14 @@ an archive's extraction stops when its cancel Event is set; a full read checks a
 (mod_tools.RULES), names the enabled ones that became not valid and so were switched off, and removes a .unzip a crash
 left."""
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 import shutil
 
-from tools.builder import game_state, icons_mod, mod_add, mod_applied, mod_code, mod_find, mod_library, mod_tools
+from tools.builder import clarity_mod, game_state, icons_mod, mod_add, mod_applied, mod_code, mod_find, mod_library, mod_outfits, mod_tools
 
-LATEST = {'totk': 'v143', 'botw': 'botw190'}
+LATEST = {'totk': 'v143', 'botw': 'botw190', 'oot': 'oot'}   # oot: Ocarina of Time's RomFS folder (update 131072)
+LABELS = {'oot': '1.1.1'}         # a version whose folder name is not one of the spec's version keys
 
 
 @dataclass(frozen=True)
@@ -39,7 +41,7 @@ class ModsState:
 
 
 def _label(spec, version):
-    return next((v.display for v in spec.versions if v.key == version), '')
+    return next((v.display for v in spec.versions if v.key == version), LABELS.get(version, ''))
 
 
 def read_state(repo, spec, app, data_dir, full=True):
@@ -94,7 +96,7 @@ def _recheck(repo, app, version, library):
 
 
 def _library(repo, spec, version, data_dir):
-    _, folder_tool = mod_tools.tools(repo)
+    _, folder_tool = mod_tools.tools(repo, version)
     return mod_library.open_library(Path(data_dir) / spec.data_folder, version, folder_tool.mods_folder(version))
 
 
@@ -102,9 +104,10 @@ def change(repo, spec, app, data_dir, action, *args):
     """One library change, then the new state."""
     library = _library(repo, spec, LATEST[spec.id], data_dir)
     if action == 'add':
-        runner, folder, cancel = args
+        runner, folder, cancel, *pick = args
         try:
-            made = mod_add.add(runner, repo, app, LATEST[spec.id], library, folder, cancel=cancel)
+            made = mod_add.add(runner, repo, app, LATEST[spec.id], library, folder, cancel=cancel,
+                               pick=pick[0] if pick else None)
         except mod_find.Refused as refused:
             return replace(read_state(repo, spec, app, data_dir, full=False), refused=(refused.reason, refused.detail))
         picked = Path(folder).stem if Path(folder).is_file() else Path(folder).name
@@ -116,7 +119,10 @@ def change(repo, spec, app, data_dir, action, *args):
     elif action == 'remove':
         mod_library.remove(library, *args)
     elif action == 'enable':
-        mod_library.set_enabled(library, *args)
+        mod_id, on = args
+        if on and not mod_library.validation(library, mod_id).valid:      # one TKMM could not read before may read now
+            mod_add.reimport(repo, app, LATEST[spec.id], library, mod_id)
+        mod_library.set_enabled(library, mod_id, on)
     elif action == 'move':
         mod_library.move(library, *args)
     elif action == 'remove_backups':
@@ -126,9 +132,51 @@ def change(repo, spec, app, data_dir, action, *args):
     return read_state(repo, spec, app, data_dir, full=False)
 
 
+def live(repo, spec, app, data_dir, outfits=False):
+    """{mod id: {'files', 'in_game'}}: each library mod's files (romfs/ and exefs/) and how many of their paths the folder
+    the game reads lists in its manifest (the 角色替换 page's "已生效": every one of them there, 2026-12-05). A path
+    present may hold a merge of several mods (the size table, a TKMM merge), so in_game says it is there, not whose."""
+    library = _library(repo, spec, LATEST[spec.id], data_dir)
+    listed = set()
+    manifest = Path(library.load) / 'manifest.tsv'
+    if manifest.is_file():
+        for line in manifest.read_text(encoding='utf-8', errors='replace').splitlines():
+            if line and not line.startswith('#'):
+                listed.add(line.split('\t', 1)[0])
+    out = {}
+    reader = mod_outfits.text_reader(repo, app, LATEST[spec.id]) if outfits else None
+    named = mod_outfits.names(repo, app, LATEST[spec.id], reader) if outfits else {}
+    chinese = os.environ.get('MNG_LANG', '').startswith('zh')
+    for mod_id in library.state['order']:
+        files = in_game = 0
+        for part in ('romfs', 'exefs'):
+            root = library.path(mod_id) / part
+            for path in (p for p in root.rglob('*') if p.is_file()) if root.is_dir() else ():
+                files += 1
+                in_game += (path.relative_to(root).as_posix() if part == 'romfs' else f'exefs/{path.relative_to(root).as_posix()}') in listed
+        out[mod_id] = {'files': files, 'in_game': in_game}
+        if outfits:                                         # what to wear to see it (mod_outfits)
+            romfs = library.path(mod_id) / 'romfs'
+            out[mod_id]['wear'] = mod_outfits.wear(mod_outfits.pieces(romfs), named, chinese,
+                                                   mod_outfits.mod_names(romfs, reader[1]))
+    return out
+
+
+def contents(repo, spec, app, data_dir, folder):
+    """The mods in a folder or an archive to choose from (mod_add.contents); mod_find.Refused when none is usable."""
+    library = _library(repo, spec, LATEST[spec.id], data_dir)
+    return mod_add.contents(repo, app, LATEST[spec.id], library, folder)
+
+
 def apply(repo, spec, app, data_dir):
     library = _library(repo, spec, LATEST[spec.id], data_dir)
     return mod_applied.apply_and_record(repo, spec, app, LATEST[spec.id], library, data_dir)
+
+
+def stage_apply(repo, spec, app, data_dir):
+    """Apply's work before the swap, while the game plays (mod_library.apply stage; Ocarina of Time's in-game install)."""
+    library = _library(repo, spec, LATEST[spec.id], data_dir)
+    return mod_applied.apply_and_record(repo, spec, app, LATEST[spec.id], library, data_dir, stage=True)
 
 
 @dataclass(frozen=True)
@@ -150,3 +198,41 @@ def install_icons(repo, spec, app, data_dir, work, made_from, switch_off):
         return IconsResult(False, 'invalid', v.reason)
     r = mod_applied.apply_and_record(repo, spec, app, LATEST[spec.id], library, data_dir)
     return IconsResult(r.ok, r.reason, '', r)
+
+
+@dataclass(frozen=True)
+class ClarityResult:
+    ok: bool
+    reason: str = ''                # '' or: not_supported, running, invalid, build, apply's (mod_library.ApplyResult)
+    detail: str = ''
+    applied: object = None          # mod_library.ApplyResult
+    report: dict | None = None      # clarity_mod.build's {pack: {palettes, changed, inherited}}
+
+
+def clarity(repo, spec, app, data_dir, preset, caves):
+    """The 画面清晰度 page's choice (the caller holds the Mods page's lock): preset None (原版) takes the clarity mod out,
+    a preset makes it from this app's game files into the library (clarity_mod), then Apply. Tears of the Kingdom only."""
+    version = LATEST[spec.id]
+    if spec.id != 'totk' or game_state.app_version(app) != version:
+        return ClarityResult(False, 'not_supported')
+    if game_state.game_running(Path(data_dir) / spec.data_folder):
+        return ClarityResult(False, 'running')
+    library = _library(repo, spec, version, data_dir)
+    report = None
+    if preset is None:
+        clarity_mod.remove(library)
+    else:
+        try:
+            work, report = clarity_mod.build(repo, app, version, library, preset, caves)
+        except clarity_mod.ClarityError as e:
+            return ClarityResult(False, 'build', str(e))
+        v = clarity_mod.install(repo, app, version, library, work, preset, caves)
+        if not v.valid:
+            return ClarityResult(False, 'invalid', v.reason)
+    r = mod_applied.apply_and_record(repo, spec, app, version, library, data_dir)
+    return ClarityResult(r.ok, r.reason, '', r, report)
+
+
+def clarity_state(repo, spec, app, data_dir):
+    """{'preset', 'caves'} of the clarity mod in force, or None (原版)."""
+    return clarity_mod.current(_library(repo, spec, LATEST[spec.id], data_dir))

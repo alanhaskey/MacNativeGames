@@ -46,6 +46,10 @@ $(OUT)/obj/%.o: % $(GFX_HEADERS) Makefile
 	@mkdir -p "$(dir $@)"
 	xcrun clang $(NATIVE_OPT) -g -Wall -Wextra $(GFX_FLAGS) -c "$<" -o "$@"
 
+# The game binary and its launcher run on macOS 26 whatever SDK builds them: with no minimum, clang and ld take the
+# SDK's version (Launcher 1.1.5, made on macOS 27, carried runtimes of minos 27.2 that macOS 26 refused, #2395). Set only on
+# these targets (make passes it to what they are made of): the translator and spirv-cross targets keep their own flags.
+$(OUT)/xc3-native-$(VERSION): export MACOSX_DEPLOYMENT_TARGET := 26.0
 $(OUT)/xc3-native-$(VERSION): $(RUNTIME_SRC) $(RUNTIME_HEADERS) $(GENERATED) $(GFX_OBJECTS) Makefile
 	xcrun clang -std=c11 $(NATIVE_OPT) -g -Wall -Wextra -Werror -Wno-deprecated-declarations $(VERSION_DEFINE) \
 	  -Ithird_party/d2r_gfx/gfx/nvn/include -I$(VOUT) -I$(OPUS_PREFIX)/include/opus -I$(VPX_PREFIX)/include \
@@ -100,13 +104,17 @@ DATA ?= $(HOME)/Library/Application Support/MacNativeGames/XC3
 SEED_CACHE ?= $(WORK)/build/shader-cache/rt-totk-native-v4-unverified
 SEED_APP_CACHE ?= $(DATA)/shader-cache
 SEED_PREPARED ?= $(OUT)/shader-prepared
-.PHONY: shader-prepare shader-seed
+.PHONY: shader-prepare shader-seed shader-libs
 shader-prepare: shader-tools
 	"$(PY)" scripts/translate_shaders.py --out "$(SEED_PREPARED)" --translator "$(OUT)/shader-service/totk_xlate" \
 	  --spirv-cross "$(OUT)/spirv-cross/spirv-cross" --main "$(WORK)/rewritten/$(VERSION)/main.patched.bin" \
 	  "$(WORK)/extracted/$(VERSION)" $(wildcard $(WORK)/extracted/aoc/*)
 shader-seed:
 	"$(PY)" scripts/prepare_shader_seed.py --out "$(OUT)/shader-seed" "$(SEED_PREPARED)" "$(SEED_CACHE)" "$(SEED_APP_CACHE)"
+# The seed's shaders compiled into Metal libraries (scripts/build_shader_libs.py, all or nothing), which the runtime loads
+# instead of compiling them while playing; make app carries them when they serve the seed.
+shader-libs:
+	"$(PY)" scripts/build_shader_libs.py --work "$(WORK)" --seed
 patches:
 	"$(PY)" scripts/prepare_patches.py --work "$(WORK)" --version $(VERSION)
 mods:
@@ -121,6 +129,7 @@ APP ?= Xenoblade Chronicles 3.app
 IN_APP = $(APP)/Contents/Resources/game
 GAME ?=
 KEYS ?=
+$(OUT)/launcher: export MACOSX_DEPLOYMENT_TARGET := 26.0
 $(OUT)/launcher: app/launcher.m Makefile
 	xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -fobjc-arc app/launcher.m -framework Cocoa -o "$@"
 $(OUT)/AppIcon.icns:
@@ -138,6 +147,7 @@ app: runtime shader-tools $(OUT)/launcher $(OUT)/AppIcon.icns
 	[ ! -d "$(WORK)/extracted/firmware/shared-fonts" ] || cp -cR "$(WORK)/extracted/firmware" "$(IN_APP)/extracted/"
 	[ "$(VERSION)" != v221 ] || [ ! -d "$(WORK)/extracted/aoc" ] || cp -cR "$(WORK)/extracted/aoc" "$(IN_APP)/extracted/"   # add-ons (2.2.1 only)
 	[ ! -f "$(OUT)/shader-seed/seed-manifest.json" ] || cp -cR "$(OUT)/shader-seed" "$(IN_APP)/build/"   # make shader-seed first
+	[ ! -f "$(OUT)/shader-libs/seed.txt" ] || ! "$(PY)" scripts/build_shader_libs.py --work "$(WORK)" --check >/dev/null || cp -cR "$(OUT)/shader-libs" "$(IN_APP)/build/"   # make shader-libs first
 	[ -f "$(OUT)/AppIcon.icns" ] && cp "$(OUT)/AppIcon.icns" "$(APP)/Contents/Resources/" || true
 	printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
 	  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -154,7 +164,7 @@ app: runtime shader-tools $(OUT)/launcher $(OUT)/AppIcon.icns
 	  '<key>NSHighResolutionCapable</key><true/>' \
 	  '<key>XC3Version</key><string>$(VERSION)</string>' \
 	  '</dict></plist>' > "$(APP)/Contents/Info.plist"
-	codesign --force --sign - "$(APP)"
+	codesign --force --sign - -r='designated => identifier "org.macnativegames.xc3"' "$(APP)"   # the bundle ID as requirement (build_app.sign_app)
 	@echo "built $(APP) for $(DISPLAY_VERSION)"
 
 # Install the app where Launchpad and Spotlight look: /Applications, or ~/Applications when that is not writable.

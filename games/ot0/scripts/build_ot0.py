@@ -13,6 +13,9 @@ from pathlib import Path
 OT0 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(OT0 / 'scripts'))
 import versions
+if str(OT0.parents[1]) not in sys.path:   # the repository root, after this folder's own modules
+    sys.path.append(str(OT0.parents[1]))
+from tools.port_app.make_path import make_path  # noqa: E402  every port's make WORK= (issue #2284)
 
 APP_NAME = 'Octopath Traveler 0'
 MODULES = ('sdk', 'subsdk0', 'main')
@@ -107,7 +110,9 @@ def check_setup(work, out, inputs):
     if subprocess.run(['xcrun', '--find', 'clang'], capture_output=True).returncode:
         raise BuildError("Xcode's Command Line Tools are missing: run xcode-select --install")
     pinned_deps(*DEPS)
-    bad = unsafe(work, WORK_UNSAFE, spaces=True)
+    # a space is fine: make is given the work folder through tools/port_app/make_path (a link without one, issue #2284)
+    # and every path in a recipe is quoted (MNG Launcher's work folders can have one)
+    bad = unsafe(work, WORK_UNSAFE, spaces=False)
     if bad:
         raise BuildError(f'the work folder\'s path has {" ".join(repr(c) for c in bad)}, which make cannot handle: {work}\n'
                          f'choose another with --work (for example --work ~/Games/OT0_build)')
@@ -245,7 +250,7 @@ def main(argv):
     data(py, game, update, keys, work, version, logs)
     rewrite(py, work, version, logs)
 
-    make = ['make', f'WORK={work}', f'VERSION={version}', f'PY={py}']
+    make = ['make', f'WORK={make_path(work, "ot0")}', f'VERSION={version}', f'PY={py}']
     say('4/5 runtime: building the runtime and the shader tools')
     run([*make, 'prepare'], logs / 'prepare.log')
     run([*make, '-j8', 'runtime', 'shader-tools'], logs / 'runtime.log')
@@ -253,7 +258,10 @@ def main(argv):
     app = out / f'{APP_NAME}.app'
     say(f'5/5 app: assembling {app}')
     try:
-        run([*make, 'app', f'APP={app}', f'GAME={update}', f'KEYS={keys}'], logs / 'app.log')
+        # what made the app, as build_app.record_update_source writes it (MNGSourceRepo, MNGWorkFolder, MNGBuildPython):
+        # a rebuild without --work (MNG Launcher, build_app.default_work) reuses this work folder
+        record = [f'MNG_REPO={OT0.parents[1]}', f'MNG_WORK={work.resolve()}', f'MNG_PYTHON={sys.executable}']
+        run([*make, 'app', f'APP={app}', f'GAME={update}', f'KEYS={keys}', *record], logs / 'app.log')
     except BuildError as error:
         shutil.rmtree(app, ignore_errors=True)
         raise BuildError(f'{error}\nthe unfinished app was removed') from None

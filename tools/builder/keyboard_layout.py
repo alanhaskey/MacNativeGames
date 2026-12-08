@@ -39,6 +39,16 @@ TITLES = {
     'camera_left': 'Camera left', 'camera_right': 'Camera right',
     'screenshot': 'Screenshot',
 }
+# A game whose buttons' uses are not confirmed yet names them by the button alone (Ocarina of Time, 2026-11-13; the uses
+# in TITLES are Zelda TotK / BotW's).
+PLAIN = {'a': 'A', 'b': 'B', 'x': 'X', 'y': 'Y', 'plus': 'Plus', 'minus': 'Minus'}
+PLAIN_GAMES = ('oot', 'fefw', 'eow', 'xc3')   # Echoes of Wisdom (2026-11-17): its uses are not all confirmed either (games/eow/README.md);
+# nor are Xenoblade Chronicles 3's (2026-12-01) or Fortune's Weave's
+
+
+def titles(game):
+    """TITLES as this game names its actions."""
+    return {**TITLES, **PLAIN} if game in PLAIN_GAMES else TITLES
 
 # Every input name keyboard.txt accepts, with what a person calls it. The Controls page's key test maps a key code
 # into this vocabulary (tools/builder_jobs/tab_controls.key_codes, from the runtime's keyboard_map.h).
@@ -78,6 +88,44 @@ DEFAULT = {
     'camera_left': ('arrow_left',), 'camera_right': ('arrow_right',),
     'screenshot': ('p',),
 }
+# A game whose runtime starts from another table (its own keyboard_map.h keymap_default): Echoes of Wisdom keeps the fixed
+# layout it had before it had key bindings (games/eow/runtime/keyboard_map.h; tests/test_builder_keyboard_eow.py compares
+# the two). The other games use DEFAULT, as before.
+DEFAULTS = {
+    'eow': {
+        'a': ('j',), 'b': ('k', 'space'), 'x': ('i',), 'y': ('u',),
+        'lstick': ('z',), 'rstick': ('c',), 'l': ('q',), 'r': ('e',),
+        'zl': ('option',), 'zr': ('shift',),
+        'plus': ('return',), 'minus': ('tab', 'escape'),
+        'left': ('f',), 'up': ('t',), 'right': ('h',), 'down': ('g',),
+        'move_up': ('w',), 'move_down': ('s',), 'move_left': ('a',), 'move_right': ('d',),
+        'camera_up': ('arrow_up',), 'camera_down': ('arrow_down',),
+        'camera_left': ('arrow_left',), 'camera_right': ('arrow_right',),
+        'screenshot': ('p',),
+    },
+    # Xenoblade Chronicles 3 (2026-12-01): its runtime's GAME_XC3 table (games/xc3/runtime/keyboard_map.h keymap_default),
+    # the keys of games/xc3/README.md; no key takes a screenshot by default (tests/test_launcher_xc3.py compares the two)
+    'xc3': {
+        'a': ('j',), 'b': ('k', 'space'), 'x': ('i',), 'y': ('u',),
+        'lstick': ('z',), 'rstick': ('c',), 'l': ('q',), 'r': ('e',),
+        'zl': ('option',), 'zr': ('shift',),
+        'plus': ('return',), 'minus': ('tab', 'escape'),
+        'left': ('f',), 'up': ('t',), 'right': ('h',), 'down': ('g',),
+        'move_up': ('w',), 'move_down': ('s',), 'move_left': ('a',), 'move_right': ('d',),
+        'camera_up': ('arrow_up',), 'camera_down': ('arrow_down',),
+        'camera_left': ('arrow_left',), 'camera_right': ('arrow_right',),
+        'screenshot': (),
+    },
+}
+
+# Luigi's Mansion 3 (PR #2353): its keyboard_map.h keymap_default is Echoes of Wisdom's, byte for byte
+# (tests/test_launcher_lm3.py compares the two)
+DEFAULTS['lm3'] = DEFAULTS['eow']
+
+
+def defaults_for(game):
+    """The default table of this game's runtime."""
+    return DEFAULTS.get(game, DEFAULT)
 
 @dataclass(frozen=True)
 class Layout:
@@ -100,14 +148,14 @@ class Layout:
         return tuple(seen)
 
 
-def default_layout(source: Path | None = None) -> Layout:
+def default_layout(source: Path | None = None, defaults: dict = DEFAULT) -> Layout:
     """The table the runtime starts from when keyboard.txt is missing or unreadable."""
-    return Layout({action: DEFAULT[action] for action in ACTIONS}, (), source)
+    return Layout({action: defaults[action] for action in ACTIONS}, (), source)
 
 
-def parse_layout(text: str, source: Path | None = None) -> Layout:
+def parse_layout(text: str, source: Path | None = None, defaults: dict = DEFAULT) -> Layout:
     """Read the file the way the runtime does: a bad line ignores the whole file."""
-    bindings = {action: list(DEFAULT[action]) for action in ACTIONS}
+    bindings = {action: list(defaults[action]) for action in ACTIONS}
     order = []
     problems = []
     for number, raw in enumerate(text.splitlines(), 1):
@@ -151,7 +199,7 @@ def parse_layout(text: str, source: Path | None = None) -> Layout:
             bindings[action] = bound
             order.append(action)
     if problems:
-        return Layout({action: DEFAULT[action] for action in ACTIONS}, tuple(problems), source)
+        return Layout({action: defaults[action] for action in ACTIONS}, tuple(problems), source)
     # Explicit bindings take their inputs away from omitted defaults. Conflicts
     # between explicit lines were rejected above, exactly as keymap_parse does.
     taken = {}
@@ -166,16 +214,16 @@ def parse_layout(text: str, source: Path | None = None) -> Layout:
     return Layout({action: tuple(names) for action, names in bindings.items()}, (), source)
 
 
-def read_layout(path: Path) -> Layout:
+def read_layout(path: Path, defaults: dict = DEFAULT) -> Layout:
     """The layout beside controls.txt; a missing file is the default table, as at runtime."""
     try:
         text = Path(path).read_text(encoding='utf-8', errors='replace')
     except OSError as error:
         if not Path(path).exists():
-            return default_layout(Path(path))
-        return Layout({action: DEFAULT[action] for action in ACTIONS},
+            return default_layout(Path(path), defaults)
+        return Layout({action: defaults[action] for action in ACTIONS},
                       (f'could not read {path}: {error.strerror or error}',), Path(path))
-    return parse_layout(text, Path(path))
+    return parse_layout(text, Path(path), defaults)
 
 
 def owner(layout: Layout, name: str) -> tuple:

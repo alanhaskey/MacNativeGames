@@ -119,6 +119,12 @@ static uint64_t app_pool(void){static uint64_t v;if(!v){const char *e=getenv("TO
 #else
 #define ASLR_SIZE (GUEST_ADDRESS_LIMIT-(uintptr_t)low_space)
 #endif
+/* The guest's heap (as much as is committed), alias region and ASLR region: the regions an Atmosphère cheat names (cheats.c). */
+void runtime_guest_regions(uint64_t base[3],uint64_t size[3]){
+ base[0]=(uintptr_t)heap;size[0]=heap?__atomic_load_n(&heap_size,__ATOMIC_RELAXED):0;
+ base[1]=ALIAS_START;size[1]=alias_space?ALIAS_SIZE:0;
+ base[2]=ASLR_START;size[2]=low_space?ASLR_SIZE:0;
+}
 static uint8_t *reserve_fixed(uint64_t at,uint64_t size){
  mach_vm_address_t a=at;   /* FIXED without OVERWRITE: fails instead of replacing an existing mapping */
  return mach_vm_map(mach_task_self(),&a,size,0,VM_FLAGS_FIXED,MEMORY_OBJECT_NULL,0,FALSE,VM_PROT_NONE,VM_PROT_ALL,VM_INHERIT_DEFAULT)==KERN_SUCCESS?(uint8_t *)(uintptr_t)a:NULL;
@@ -310,7 +316,7 @@ void runtime_guest_resident(uint64_t *resident,uint64_t *dirty,uint64_t *compres
 }
 static void host_diag_init(void) { fprintf(stderr,"[totk] native diagnostics initialized\n"); }
 static void host_oe_init(void) { fprintf(stderr,"[totk] application environment: local macOS process\n"); }
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_DKB)
 void runtime_aoc_announce(void); int runtime_aoc_count(void); int runtime_aoc_list(int *out,int offset,int count);   /* aoc_romfs.c */
 static void host_aoc_init(void) { runtime_aoc_announce(); }   /* aoc_romfs.c: the DLC volumes (botw.md) */
 static int host_aoc_count(void) { return runtime_aoc_count(); }

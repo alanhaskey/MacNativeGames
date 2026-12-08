@@ -18,6 +18,12 @@ int fps_overlay_enabled(void);
 /* Shared user toggle for every in-picture HUD layer: FPS, shader collection and load telemetry. */
 int fps_overlay_hints_enabled(void);
 int fps_overlay_toggle_hints(void);   /* atomically toggles all HUD layers and returns the new visibility */
+/* The shared iPhone / iPad app's overlay choice (games/totk/ios/Sources/advanced_view.m, its Settings pane's TOTK_HUD_MODE),
+   with the shared fps_overlay.h's values. This layer has one HUD (FPS, shaders, load: the shared panel's ALL): every mode
+   but HUD_MODE_OFF shows it, HUD_MODE_OFF hides it, as key 1's toggle. */
+enum { HUD_MODE_OFF = 0, HUD_MODE_ALL = 1, HUD_MODE_MINIMAL = 2, HUD_MODE_FULL = 3, HUD_MODE_BARE = 4 };
+int fps_overlay_hud_mode(void);
+void fps_overlay_set_hud_mode(int mode);   /* HUD_MODE_*; other values are ignored */
 /* Pixel scale (1..FPS_OVERLAY_MAX_SCALE) for a game picture view_h pixels tall: one text line is about 3% of its height. */
 int fps_overlay_scale(double view_h);
 /* The line in a 5x7 pixel font on a dark box, as BGRA8 pixels in out (FPS_OVERLAY_TEX_W x FPS_OVERLAY_TEX_H,
@@ -36,7 +42,7 @@ int hud_snapshot(int line, char *out, size_t n, int *highlight);   /* 0: the lin
 void fps_overlay_raster_line(const char *text, int highlight, int scale, uint8_t *out, int *box_w, int *box_h);
 void fps_overlay_raster_line_tex(const char *text, int highlight, int scale, uint8_t *out, int tex_w, int tex_h, int *box_w, int *box_h);
 /* The bottom-right load line (totk_sysload.c) is wider than the other two: its texture. */
-enum { LOAD_OVERLAY_TEX_W = 2048 };   // the widest line (every value 100%) at scale 4 (1440p)
+enum { LOAD_OVERLAY_TEX_W = 2560 };   // 85 characters with three CPU tiers (M6: S 2, P 4, E 6) at scale 4; 2048 cut its end off   // the widest line (every value 100%) at scale 4 (1440p)
 int fps_overlay_has_glyph(char c);
 int fps_overlay_line_pixel_font(const char *text);   // 0: the line has a character the pixel font lacks (drawn with CoreText)
 /* TOTK automatic shader collection, bottom-left box (2026-10-16 night): "SHADER +<new>/<in the cache> PSO +<new pipelines>",

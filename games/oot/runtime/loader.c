@@ -292,6 +292,27 @@ static void relocate(Module *m) {
   memcpy(m->base+r->where,&v,8);
  }
 }
+#if !TARGET_OS_IPHONE
+/* The nn::fs functions this runtime serves (runtime_fs_override: the RomFS and the host's save, temporary, cache and SD
+   card storage) are bound where a module imports them (relocate). A caller can also reach a function's body in the module
+   that defines it (the SDK) without an import: a player's code mod finds nn::fs::MountSdCard so (2026-12-04, Fast
+   Travel: "sm: service fsp-srv not implemented" from MountSdCard+0x48), and the body then asks Horizon's file system
+   service, which this runtime does not run. So each such body starts with a jump to the same host function as its imports:
+   ldr x16, #8; br x16; .quad <host>. No game reaches these bodies otherwise (the service is missing, the start would stop
+   there), so nothing they did before changes. */
+static void redirect_fs_bodies(void) {
+ unsigned done=0,small=0;
+ for(unsigned i=0;i<NM;i++){Module *m=&modules[i];
+  for(unsigned k=0;k<m->nsym;k++){const Symbol *s=&m->symbols[k];
+   if(!s->defined||strncmp(s->name,"_ZN2nn2fs",9)||s->value+16>m->text_end||s->value&3)continue;
+   void *p=runtime_fs_override(s->name);if(!p)continue;
+   if(s->size<16){small++;continue;}
+   p=runtime_hle_wrap_named(p,s->name);
+   uint32_t code[4]={0x58000050u,0xd61f0200u,0,0};uint64_t at=(uint64_t)(uintptr_t)p;memcpy(code+2,&at,8);   /* ldr x16, #8; br x16 */
+   memcpy(m->base+s->value,code,16);done++;}}
+ fprintf(stderr,"[totk] nn::fs bodies in the modules that define them jump to this runtime's: %u (%u too short to change)\n",done,small);
+}
+#endif
 static void verify_identity(int negative) {
  unsigned checked=0;void *original=required("nnMain");
  for(unsigned i=0;i<NM;i++)for(unsigned j=0;j<modules[i].nreloc;j++) {
@@ -302,6 +323,15 @@ static void verify_identity(int negative) {
   need(actual==(uintptr_t)original,"guest nnMain address identity changed");checked++;
  }
  need(checked>0,"nnMain identity reference missing");
+}
+/* The alignment gap between the key page and the patch area: this runtime's own code for Ocarina of Time's main goes
+   there on the Mac (oot_stub_area.h; the text padding is left to code mods). Read-execute like the patch area once it
+   holds code, otherwise left as mapped. */
+static int stub_gap_used(const Module *m) {
+ uint64_t a=m->key_off+0x4000,b=m->patch_off;
+ if(b<=a||b>m->file_size)return 0;
+ for(uint64_t k=a;k+8<=b;k+=8){uint64_t v;memcpy(&v,m->base+k,8);if(v)return 1;}
+ return 0;
 }
 static void seal(Module *m) {
  size_t rx=page_up(m->text_end),ro_end=m->data_off&~(size_t)0x3fff;
@@ -316,9 +346,11 @@ static void seal(Module *m) {
  need(mprotect(m->base+m->key_off,0x4000,PROT_READ)==0,"key page R");
  size_t patch_end=page_up(m->file_size);
  need(mprotect(m->base+m->patch_off,patch_end-m->patch_off,PROT_READ|PROT_EXEC)==0,"patch RX");
+ if(stub_gap_used(m)){uint64_t g=m->key_off+0x4000;need(mprotect(m->base+g,m->patch_off-g,PROT_READ|PROT_EXEC)==0,"stub gap RX");sys_icache_invalidate(m->base+g,m->patch_off-g);}
  sys_icache_invalidate(m->base,rx);sys_icache_invalidate(m->base+m->patch_off,patch_end-m->patch_off);
 }
 static void check_permissions(Module *m) {
+ const int gap_code=stub_gap_used(m);
  mach_vm_address_t a=(uintptr_t)m->base,end=a+m->size;
  while(a<end) {
   mach_vm_size_t size=0;vm_region_basic_info_data_64_t info;mach_msg_type_number_t count=VM_REGION_BASIC_INFO_COUNT_64;mach_port_t obj=0;
@@ -328,7 +360,8 @@ static void check_permissions(Module *m) {
   uint64_t off=a-(uintptr_t)m->base;
   vm_prot_t expected=off>=page_up(m->file_size)?(VM_PROT_READ|VM_PROT_WRITE):
    (off<page_up(m->text_end)||off>=m->patch_off)?(VM_PROT_READ|VM_PROT_EXECUTE):
-   ((off>=page_up(m->text_end)&&off<(m->data_off&~0x3fffULL))||off==m->key_off)?VM_PROT_READ:(VM_PROT_READ|VM_PROT_WRITE);
+   ((off>=page_up(m->text_end)&&off<(m->data_off&~0x3fffULL))||off==m->key_off)?VM_PROT_READ:
+   (gap_code&&off>=m->key_off+0x4000&&off<m->patch_off)?(VM_PROT_READ|VM_PROT_EXECUTE):(VM_PROT_READ|VM_PROT_WRITE);
   need(info.protection==expected,"module permission mismatch");a+=size;
  }
 }
@@ -639,6 +672,9 @@ int main(int argc,char **argv) {
  load_tables();
  for(unsigned i=0;i<NM;i++)map_module(&modules[i],argv[1]);
  for(unsigned i=0;i<NM;i++)relocate(&modules[i]);
+#if !TARGET_OS_IPHONE
+ if(!getenv("TOTK_EXPORT_IOS"))redirect_fs_bodies();   /* not into exported code: the targets are this process's */
+#endif
  for(unsigned i=0;i<NM;i++)if(!strcmp(modules[i].name,"main"))runtime_game_patches(&modules[i]);
 #if !TARGET_OS_IPHONE
  if(!strcmp(argv[2],"export-ios")){const char *out=getenv("TOTK_EXPORT_IOS");need(out!=NULL,"export-ios needs TOTK_EXPORT_IOS=<dir>");export_ios_text(argv[1],out);return 0;}

@@ -17,6 +17,7 @@
 #include "ns2_resolution.h"
 #include "totk_shader_contrib.h"   // totk_contrib_prune
 #include "totk_contrib_upload.h"   // the shader inbox: asked once, sent while playing
+#import "mng_active.h"             // the day's report of active players
 #import "touch_pad.h"
 #import "start_screen.h"
 
@@ -114,6 +115,7 @@ static void cloud_folder_apply(void) {
 /* Key 1's settings panel is Mac only (runtime/frontend.m). */
 void runtime_settings_toggle(void) {}
 void runtime_settings_page(int page) { (void)page; }
+void runtime_settings_press(int n) { (void)n; }
 #if !TARGET_OS_VISION
 static void apply_display_settings(void);   // below, next to the pane helpers it uses
 #endif
@@ -602,6 +604,7 @@ static void apply_settings(void) {
     // Controller input does not reset the idle timer; auto-lock would suspend the game mid-play or mid shader import.
     application.idleTimerDisabled = YES;
     audio_observe();
+    mng_active_start(@"oot", mng_active_version());   // the day's report of active players (off in the Settings app's pane)
     /* The Mac launcher passes the preferred language as TOTK_LOCALE (PR #97); "zh-Hans-CN" maps to zh-Hans in services.c. */
     NSString *preferred = NSLocale.preferredLanguages.firstObject;
     if (preferred.length) setenv("TOTK_LOCALE", preferred.UTF8String, 1);

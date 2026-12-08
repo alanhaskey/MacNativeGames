@@ -46,6 +46,10 @@ $(OUT)/obj/%.o: % $(GFX_HEADERS) Makefile
 	@mkdir -p "$(dir $@)"
 	xcrun clang $(NATIVE_OPT) -g -Wall -Wextra $(GFX_FLAGS) -c "$<" -o "$@"
 
+# The game binary and its launcher run on macOS 26 whatever SDK builds them: with no minimum, clang and ld take the
+# SDK's version (Launcher 1.1.5, made on macOS 27, carried runtimes of minos 27.2 that macOS 26 refused, #2395). Set only on
+# these targets (make passes it to what they are made of): the translator and spirv-cross targets keep their own flags.
+$(OUT)/ot0-native-$(VERSION): export MACOSX_DEPLOYMENT_TARGET := 26.0
 $(OUT)/ot0-native-$(VERSION): $(RUNTIME_SRC) $(RUNTIME_HEADERS) $(GENERATED) $(GFX_OBJECTS) Makefile
 	xcrun clang -std=c11 $(NATIVE_OPT) -g -Wall -Wextra -Werror -Wno-deprecated-declarations $(VERSION_DEFINE) \
 	  -Ithird_party/d2r_gfx/gfx/nvn/include -I$(VOUT) -I$(OPUS_PREFIX)/include/opus -I$(VPX_PREFIX)/include \
@@ -103,6 +107,10 @@ APP ?= Octopath Traveler 0.app
 IN_APP = $(APP)/Contents/Resources/game
 GAME ?=
 KEYS ?=
+MNG_REPO ?=
+MNG_WORK ?=
+MNG_PYTHON ?=
+$(OUT)/launcher: export MACOSX_DEPLOYMENT_TARGET := 26.0
 $(OUT)/launcher: app/launcher.m Makefile
 	xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -fobjc-arc app/launcher.m -framework Cocoa -o "$@"
 $(OUT)/AppIcon.icns:
@@ -133,7 +141,11 @@ app: runtime shader-tools $(OUT)/launcher $(OUT)/AppIcon.icns
 	  '<key>NSHighResolutionCapable</key><true/>' \
 	  '<key>OT0Version</key><string>$(VERSION)</string>' \
 	  '</dict></plist>' > "$(APP)/Contents/Info.plist"
-	codesign --force --sign - "$(APP)"
+	@# what made the app (scripts/build_ot0.py passes them; build_app.record_update_source's keys): MNG Launcher reuses the work folder
+	if [ -n "$(MNG_WORK)" ]; then plutil -insert MNGSourceRepo -string "$(MNG_REPO)" "$(APP)/Contents/Info.plist" && \
+	  plutil -insert MNGWorkFolder -string "$(MNG_WORK)" "$(APP)/Contents/Info.plist" && \
+	  plutil -insert MNGBuildPython -string "$(MNG_PYTHON)" "$(APP)/Contents/Info.plist"; fi
+	codesign --force --sign - -r='designated => identifier "org.macnativegames.ot0"' "$(APP)"   # the bundle ID as requirement (build_app.sign_app)
 	@echo "built $(APP) for $(DISPLAY_VERSION)"
 
 # Install the app where Launchpad and Spotlight look: /Applications, or ~/Applications when that is not writable.

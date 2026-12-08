@@ -29,9 +29,26 @@ class Refused(Exception):
     pass
 
 
-def express_plan(app, python=sys.executable, work=None):
-    """update_runtime.py --plan for an installed app (tools/builder_jobs/installed.py asks the same)."""
+CHARACTER_SELECT = Path(__file__).resolve().parent / 'character_select.py'
+
+
+# The ports added 2026-12-01 (user: "加入 建议第一批"): each built by its own games/<game>/build.py with the launcher's
+# arguments (game, -k, --update, --dlc, --firmware / --shared-fonts, --work, -o)
+PORTS = ('xc3', 'kirby', 'mvdk', 'wonder',
+         'ssbu', 'ot0', 'ori',   # the second batch (user 2026-12-01: "第一档 加入")
+         'pokesv', 'pla', 'unicorn', 'by3', 'alc', 'lm3', 'p5r')   # the third batch (2026-12-01)
+# The games whose build reads no fonts at all, so none is passed: TMNT (after PR #2125), Octopath Traveler 0 (no fonts
+# step) and Persona 5 Royal (app/launcher.c asks for no system font; its build.py says the fonts given are not used)
+NO_FONTS_PASSED = ('tmnt', 'ot0', 'p5r')
+
+
+def express_plan(app, python=sys.executable, work=None, quick=False):
+    """update_runtime.py --plan for an installed app (tools/builder_jobs/installed.py asks the same). quick: asked for a
+    快速启动, whose update makes only the title's shaders again, so a new translator or chain needs no full build for it
+    (games/oot/build.py update_blocker 'title')."""
     from tools.builder_jobs.installed import plan
+    if quick:
+        return plan(app, python, work, env={**os.environ, 'OOT_SHADERS': 'title'})
     return plan(app, python, work) if work else plan(app, python)
 
 
@@ -40,8 +57,21 @@ def same_version(plan, update_plan):
     when it is known: a card image without [vNNN] in its name, or files of another version, take the full build."""
     if update_plan.get('game') != plan.get('game'):
         return False
-    if plan['game'] == 'oot':   # one version is built (131072), checked by the build itself
+    if plan['game'] in ('oot', 'fefw'):   # one version is built (131072), checked by the build itself
         return True
+    if plan['game'] == 'tmnt':
+        return update_plan.get('version') == 'v0' and not plan.get('update')
+    if plan['game'] == 'dread':
+        expected = 327680 if update_plan.get('version') == 'v210' else 0 if update_plan.get('version') == 'v100' else None
+        return expected is not None and (plan.get('update_version') if plan.get('update') else 0) == expected
+    if plan['game'] == 'odyssey':   # 1.3.0 and 1.4.1 build the same app (the same code and merged data)
+        return True
+    if plan['game'] in PORTS:   # no update without the game files (update_runtime.plan answers full): never reached
+        return False
+    if plan['game'] == 'eow':   # one version is built (1.1.0)
+        return plan.get('update_version') == 196608
+    if plan['game'] == 'acnh':   # update_runtime.plan: 'v<update version>' of the app
+        return plan.get('update') is not None and update_plan.get('version') == f'v{plan.get("update_version")}'
     app_version = repo.build_app().VERSIONS.get(update_plan.get('version') or '', {}).get('version')
     dropped = plan.get('update_version') if plan.get('update') else 0
     return dropped is not None and app_version is not None and str(app_version) == str(dropped)
@@ -50,6 +80,9 @@ def same_version(plan, update_plan):
 def command(request, python=sys.executable):
     """(script, arguments, work folder, app path, kind, game) for a request, kind being express, fast or full (the three updates
     of docs/install.md, the fastest that fits; user 2026-11-12: "不要用最慢的形式打包"):
+      {update: <app>, shaders: true}                  only its shaders and pipelines, from the newest list: shader_update.py
+      {install: 'character-select', app: <app>}       OoT Character Select with one click (kind mod-install, an Ocarina
+                                                      of Time app an express or fast update fits): character_select.py
       {update: <app>, work?}                          an installed app, without files: update_runtime.py [--seed]
                                                       [--work <work>] (a work folder moved on the Storage page;
                                                       the app records it from then on)
@@ -59,10 +92,24 @@ def command(request, python=sys.executable):
     The work folder is the one the app records, else work_root/<game>, else build_app.default_work (the one rule of
     build_app.py, update_runtime.py and the Launcher)."""
     b = repo.build_app()
+    if request.get('install') == 'character-select':   # OoT Character Select with one click (character_select.py)
+        app = Path(request['app']).expanduser()
+        up = express_plan(app, python)
+        if up.get('game') != 'oot':
+            raise Refused(t('OoT Character Select is a mod for Ocarina of Time', 'OoT Character Select 是时之笛的模组'))
+        if up['kind'] not in ('express', 'fast') or not up.get('work'):
+            raise Refused(t(f'this app needs a full build first: {up["reason"]}', f'这个 App 要先完整打包一次：{up["reason"]}'))
+        return CHARACTER_SELECT, [str(app), '--work', str(up['work'])], Path(up['work']), app, 'mod-install', 'oot'
+    if request.get('update') and request.get('shaders'):   # only the shaders and pipelines (shader_update.py)
+        app = Path(request['update']).expanduser()
+        up = express_plan(app, python)
+        if not up.get('work'):
+            raise Refused(up.get('reason') or t('the app records no work folder', '这个 App 没有记录工作文件夹'))
+        return repo.SHADER_UPDATE, [str(app)], Path(up['work']), app, 'shaders', up.get('game')
     if request.get('update'):
         app = Path(request['update']).expanduser()
         given = request.get('work')
-        up = express_plan(app, python, given)
+        up = express_plan(app, python, given, quick=bool(request.get('quick')))   # 快速启动 from a card: the same quick build
         if up['kind'] == 'full':
             raise Refused(t(f'this app needs a full build: {up["reason"]}. Drop its game files in step 1',
                             f'这个 App 要完整打包：{up["reason"]}。请在第一步拖入它的游戏文件'))
@@ -83,30 +130,34 @@ def command(request, python=sys.executable):
     work_root = (request.get('work_root') or '').strip()
     work = b.default_work(out, plan['game'])[0] if out.is_dir() or not work_root else Path(work_root).expanduser() / plan['game']
     if out.is_dir():
-        up = express_plan(out, python)
-        if up['kind'] in ('express', 'fast') and same_version(plan, up):
+        up = express_plan(out, python, quick=bool(request.get('quick')))
+        from tools.builder_jobs import code_mods   # the code mods switched on differ from the app's: a full build merges them,
+        home = Path(os.environ.get('MNG_HOME') or Path.home())   # but Ocarina of Time's update does (run(): --code-mod)
+        if up['kind'] in ('express', 'fast') and same_version(plan, up) and \
+                (plan['game'] in code_mods.UPDATE_MERGES or not code_mods.pending(plan, home, out)):
             return (repo.UPDATE_RUNTIME, [str(out)] + (['--seed'] if up['kind'] == 'fast' else []), Path(up['work']), out,
                     up['kind'], plan['game'])
     argv = [plan['base']]
-    if plan.get('keys') and plan['game'] in ('totk', 'botw'):
+    if plan.get('keys') and plan['game'] in ('totk', 'botw', 'dread', 'tmnt', 'acnh', 'eow', 'odyssey', *PORTS):
         argv += ['-k', plan['keys']]
     if plan.get('update'):
         argv += ['--update', plan['update']]
     for dlc in plan.get('dlc') or []:
         argv += ['--dlc', dlc]
-    if plan.get('firmware'):
+    if plan.get('firmware') and plan['game'] not in NO_FONTS_PASSED:
         argv += ['--firmware', plan['firmware']]
-    elif plan.get('fonts'):
+    elif plan.get('fonts') and plan['game'] not in NO_FONTS_PASSED:
         argv += ['--shared-fonts', plan['fonts']]
     argv += ['--work', str(work), '-o', str(out)]
-    return repo.BUILD_APP, argv, work, out, 'full', plan['game']
+    script = repo.REPO/f'games/{plan["game"]}/build.py' if plan['game'] in ('dread', 'tmnt', 'acnh', 'eow', 'odyssey', *PORTS) else repo.BUILD_APP
+    return script, argv, work, out, 'full', plan['game']
 
 
 class Steps:
     """The logs build_app.py starts in <work>/logs after `since`, in the order they start."""
 
     def __init__(self, logs, since):
-        self.logs, self.since, self.seen = Path(logs), since, {}
+        self.logs, self.since, self.seen, self.counted = Path(logs), since, {}, {}
 
     def poll(self, now):
         try:
@@ -127,23 +178,75 @@ class Steps:
 
     def count(self, name):
         """(done, total) of the last 'N/M' counter in the end of a step's log, or None: the tools that run long
-        (translation, shader libraries, pipelines) print one as they go."""
+        (translation, shader libraries, pipelines) print one as they go. A counter the step has shown stays until its
+        next one: the pipeline tool prints one every 512 pipelines and its other lines in between pushed it out of the
+        4 KB read here, so the Launcher's counter went away while the build went on (player report 2026-11-24:
+        "The pipeline counter disappears during an active build", 6,144 to 6,656 of 29,300)."""
         try:
             with open(self.logs / f'{name}.log', 'rb') as f:
                 f.seek(0, os.SEEK_END)
                 f.seek(max(0, f.tell() - 4096))
                 tail = f.read().decode(errors='replace')
         except OSError:
-            return None
+            return self.counted.get(name)
         for m in reversed(list(_COUNT.finditer(tail))):
             done, total = int(m.group(1)), int(m.group(2))
             if 2 <= total and done <= total:
-                return done, total
+                self.counted[name] = done, total
+                break
+        return self.counted.get(name)
+
+
+def stay_awake(pid):
+    """Keep the Mac from idle sleep until the build's process ends (caffeinate -i -w: it leaves with it, also when this
+    job is killed; the display may still sleep). A build is 40-60 min of nobody touching the Mac, and a Mac that slept
+    through part of it made the build that much longer (player report 2026-11-24: "macOS entered idle sleep several
+    times"). Without caffeinate the build runs as before."""
+    try:
+        return subprocess.Popen(['/usr/bin/caffeinate', '-i', '-w', str(pid)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
         return None
+
+
+QUICK_GAMES = {'oot'}   # games whose build can carry only the title's shaders (games/oot/build.py shader_mode 'title')
+
+
+def job_env(request, game):
+    """The build's environment: this one's, and for a quick build (request quick: MNG Launcher's 快速启动, user 2026-11-13:
+    "就带上 菜单的 着色器就行") OOT_SHADERS=title, so the app carries only the title's shaders; its card then offers
+    补全着色器 (a shaders request), which makes it a full app."""
+    env = dict(os.environ)
+    if request.get('quick'):
+        if game not in QUICK_GAMES:
+            raise Refused(t('a quick start is only for Ocarina of Time so far', '快速启动目前只支持时之笛'))
+        env['OOT_SHADERS'] = 'title'
+    return env
+
+
+def with_open_fonts(argv, emit, make=None):
+    """用开源字体 (user 2026-11-18): the build's arguments with --shared-fonts <the open-source Noto fonts of
+    tools/deps/open_fonts.py>, made once per Mac, as Ocarina of Time takes them (games/oot/build.py prepare_fonts). Every
+    build that takes --shared-fonts (build_app.py, games/<game>/build.py) accepts the folder: its manifest has the six
+    rows build_app.py validate_fonts checks, and each runtime decodes a BFTTF by its header's key (0 here). A folder the
+    player gave (--firmware, --shared-fonts) wins. make stands in for open_fonts in the tests."""
+    if '--firmware' in argv or '--shared-fonts' in argv:
+        return argv
+    if make is None:
+        from tools.deps.open_fonts import open_fonts as make
+    emit('log', text=t('making the system fonts from open-source Noto fonts (downloaded once for this Mac)',
+                       '正在用开源 Noto 字体制作系统字体（这台 Mac 只下载一次）'))
+    try:
+        folder = Path(make())
+    except Exception as e:   # tools/deps DepsError (a download or fontTools step), or an OSError
+        raise Refused(t(f'the open-source fonts could not be made: {e}', f'开源字体没做成：{e}')) from None
+    at = argv.index('--work')
+    return argv[:at] + ['--shared-fonts', str(folder)] + argv[at:]
 
 
 def run(request, emit, history_dir, python=sys.executable, script=None, record=None):
     chosen, argv, work, out, kind, game = command(request, python)
+    env = job_env(request, game)
     if record is not None:   # the shared record names the job for a window that did not start it (shared.py)
         shared.describe(record, game=game, app=str(out), kind=kind)
     home = Path(os.environ.get('MNG_HOME') or Path.home())
@@ -154,17 +257,30 @@ def run(request, emit, history_dir, python=sys.executable, script=None, record=N
         if extra:
             at = argv.index('--work')
             argv = argv[:at] + extra + argv[at:]
+    elif kind in ('express', 'fast') and script is None:   # Ocarina of Time: other code mods than the app's, merged by the update
+        from tools.builder_jobs import code_mods
+        extra, writer = code_mods.update_arguments(game, home, out)
+        if extra:
+            argv, record_mods = argv + extra, writer
+            emit('log', text=t('the code mods switched on changed: main is made again in this update',
+                               '打开代码的模组变了：这次更新会重新合并、改写游戏代码（main）'))
     # each kind of update has its own measured history: an express update takes minutes, a full build much longer
-    record = history.record_path(history_dir, game, 'macos' if kind == 'full' else f'macos-{kind}')
+    record = history.record_path(history_dir, game, ('macos-quick' if request.get('quick') else
+                                                      'macos' if kind == 'full' else f'macos-{kind}'))
     estimator = history.Estimator(history.load(record))
     start = time.time()
     LOGS.mkdir(parents=True, exist_ok=True)
     keep = LOGS / f'builder-app-{game}-{time.strftime("%Y%m%d-%H%M%S")}.log'
+    real_build = script is None   # tests pass a script of their own: nothing of theirs goes into the Launcher's list
     script = script or chosen
+    # steps_last: how many steps the same kind of build took on this Mac last time (the window says "N steps last time")
+    if kind == 'full' and (request.get('plan') or {}).get('open_fonts'):
+        argv = with_open_fonts(argv, emit)
     emit('plan', game=game, app=str(out), work=str(work), log=str(keep), measured=estimator.last is not None,
-         command=[str(script), *argv], kind=kind)
+         command=[str(script), *argv], kind=kind, steps_last=len(estimator.last) if estimator.last else None)
     proc = subprocess.Popen([python, '-u', str(script), *argv], cwd=repo.REPO, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True)
+                            stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True, env=env)
+    awake = stay_awake(proc.pid)
     cancelled = threading.Event()
 
     def cancel(*_):
@@ -204,11 +320,12 @@ def run(request, emit, history_dir, python=sys.executable, script=None, record=N
             if now - last >= 1:
                 last = now
                 since = now - seen[-1][1] if seen else 0
-                fraction, left, measured = estimator.update(state['step'], since, state['stage'])
                 counted = steps.count(state['step']) if state['step'] else None
+                fraction, left, measured, step_left = estimator.update(state['step'], since, state['stage'], counted)
                 emit('progress', fraction=round(fraction, 4), left=None if left is None else round(left),
                      elapsed=round(now - start), measured=measured,
-                     step_done=counted and counted[0], step_total=counted and counted[1])
+                     step_done=counted and counted[0], step_total=counted and counted[1],
+                     step_left=None if step_left is None else round(step_left))
             time.sleep(0.25)
     ticker = threading.Thread(target=tick, daemon=True)
     ticker.start()
@@ -231,6 +348,9 @@ def run(request, emit, history_dir, python=sys.executable, script=None, record=N
         code = proc.wait()
     finally:
         state['done'] = True
+        if awake:   # it has left with the build, or leaves now
+            awake.terminate()
+            awake.wait()
         ticker.join(timeout=3)
         new_steps(time.time())   # a step that started after the ticker's last look
         for s, h in previous.items():
@@ -240,6 +360,9 @@ def run(request, emit, history_dir, python=sys.executable, script=None, record=N
         history.record(record, steps.poll(end), end)
         if record_mods:
             record_mods(out)
+        if real_build:   # the app goes into the Launcher's own list (installed.py known-apps.json)
+            from tools.builder_jobs.installed import remember
+            remember([str(out)])
         emit('progress', fraction=1.0, left=0, elapsed=round(end - start), measured=True)
         emit('done', ok=True, app=str(out), elapsed=round(end - start), note=mods_note(game, out, True, ''))
         return 0

@@ -96,7 +96,8 @@ HTTPS to the project's shader inbox (https://mac-native-games.com), about 20 sec
 hour, and never asks again; "Don't contribute" sends nothing and never asks again. "Contribute shaders automatically" in
 Settings (the Mac's settings panel, display page; the iPhone / iPad Settings app) turns it on or off at any time. Only
 shader and pipeline identifiers, the game and app versions, the device model and system version, and a random id are
-sent. On the Mac the file is `shader-list-contribution/shader-list-contribution.txt` in your clone (Breath of the
+sent; for a Switch 2 game also the name of the rule its shader identifiers are made with (the file's line
+`# Shader key rule:`, the same for every player of that app), which the merge places the rows by. On the Mac the file is `shader-list-contribution/shader-list-contribution.txt` in your clone (Breath of the
 Wild's `shader-list-contribution-botw.txt`, Bananza's `-dkb`, Pokopia's `-pkp`). The upload is the only way in: since
 2026-11-12 no file is taken from a GitHub issue.
 
@@ -176,7 +177,9 @@ python3 games/totk/scripts/shader_list.py prune games/totk/assets/shader_list.ts
 ```
 
 It takes `V` rows and render pipeline `R` / `B` / `T` rows. Every row goes to the game its shader keys belong to,
-whatever game the app named; a row no one can place stays in the inbox. A seed made before 2026-10-22 has no
+whatever game the app named. A row it does not take (keys of an older shader key rule, several games' shaders, or no
+game's) is set aside in the inbox with that reason once the lists are marked: it no longer counts as waiting, and every
+merge looks at it again. A seed made before 2026-10-22 has no
 shader-keys.json and is refused. Then check with `shader_list.py stats`, commit the lists and push; the next builds
 carry the new variants.
 

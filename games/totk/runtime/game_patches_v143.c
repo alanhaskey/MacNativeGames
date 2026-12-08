@@ -20,6 +20,7 @@
 #include <TargetConditionals.h>
 #include "text_padding_v143.h"   /* who owns which bytes after the code */
 #include "prompt_cache_v143.h"
+#include "../third_party/d2r_gfx/gfx/nvn/mfx_target.h"   /* mfx_target_pack: the fixed MetalFX output size */
 _Static_assert(PAD_V143_ASPECT_LEN == 4 * ASPECT_STUB && PAD_V143_VERT_LEN == 2 * ASPECT_VSTUB, "1.4.3 padding: aspect stub sizes");
 #if !TARGET_OS_IPHONE
 #include <mach/mach.h>
@@ -108,7 +109,7 @@ static void patch_secondary_animation(Module *m,uint64_t data,uint64_t stub){
     };
     enum { WORDS=19 };
     _Static_assert(WORDS*4==PAD_V143_CLOTH_LEN,"1.4.3 padding: cloth veneer size");
-    if(stub+WORDS*4>((m->text_end+0x3fff)&~0x3fffULL)||data+8>m->size)
+    if(!PAD_V143_TAIL_FITS(m)||stub+WORDS*4>PAD_V143_BASE(m)+PAD_V143_SIZE||data+8>m->size)
         runtime_fail("1.4.3 secondary animation patch layout");
     uint32_t code[WORDS]={
         adrp(8,(uintptr_t)m->base+stub,(uintptr_t)m->base+data),
@@ -144,8 +145,8 @@ static void patch_realtime(Module *m){
     /* Keep executable veneers inside the text segment. iOS embeds x0 as a
      * signed RX segment, so these bytes must be emitted by export-ios rather
      * than written after the app starts. */
-    uint64_t stub=((m->text_end+15)&~15ULL)+PAD_V143_FRAME_STEP;
-    if(data+0x4000!=m->size||stub+PAD_V143_FRAME_STEP_LEN>((m->text_end+0x3fff)&~0x3fffULL))runtime_fail("1.4.3 frame-step patch layout");
+    uint64_t stub=PAD_V143_BASE(m)+PAD_V143_FRAME_STEP;
+    if(data+0x4000!=m->size||!PAD_V143_TAIL_FITS(m)||stub+PAD_V143_FRAME_STEP_LEN>PAD_V143_BASE(m)+PAD_V143_SIZE)runtime_fail("1.4.3 frame-step patch layout");
     const Patch guards[]={
         {0x3e5658,0x1e210808,0},{0x2daa54,0xbd425260,0},{0x2daa58,0x52a84e08,0},
         {0x2daa6c,0x5e21d800,0},{0x2daa70,0x1e201820,0},{0x2daa74,0x1e2c1001,0},{0x2daa78,0x1e210800,0}};
@@ -179,7 +180,7 @@ static void patch_realtime(Module *m){
  #endif
     frame_step_data=(_Atomic uint64_t *)(void *)(m->base+data);
     frame_interval_data=(_Atomic uint32_t *)(void *)(m->base+data+8);frame_step_store(1.0f/60.0f);
-    patch_secondary_animation(m,data,((m->text_end+15)&~15ULL)+PAD_V143_CLOTH);
+    patch_secondary_animation(m,data,PAD_V143_BASE(m)+PAD_V143_CLOTH);
     fprintf(stderr,"[totk] 1.4.3 real-time frame step: 7 guarded sites, producer veneer +%#llx; original half-step selector and ratio/inverse/seconds/FPS calculations retained\n",(unsigned long long)stub);
 }
 /* High frame rates (#61, sky-island trampolines): the contact code at main+0x562a64 scales the bounce vector by 0.1
@@ -191,8 +192,8 @@ static void patch_slowmo_bounce(Module *m){
     const char *e=getenv("TOTK_HIGHFPS_FIX");if(e&&!strcmp(e,"0"))return;
     /* after the ultrawide veneers (+48, 4 x 32 bytes) and the cloth/hair clock (+176, 19 words); read-only data starts
        at the next 4 KiB page */
-    uint64_t stub=((m->text_end+15)&~15ULL)+PAD_V143_BOUNCE;
-    if(stub+PAD_V143_BOUNCE_LEN>((m->text_end+0xfff)&~0xfffULL))runtime_fail("1.4.3 bounce veneer layout");
+    uint64_t stub=PAD_V143_BASE(m)+PAD_V143_BOUNCE;
+    if(!PAD_V143_TAIL_FITS(m)||stub+PAD_V143_BOUNCE_LEN>PAD_V143_BASE(m)+PAD_V143_SIZE)runtime_fail("1.4.3 bounce veneer layout");
     uint32_t veneer[]={0xbd402920,   /* ldr s0, [x9, #0x28]: X+0x28 */
         0xbd403921,                  /* ldr s1, [x9, #0x38]: the 30 Hz ratio (s1 is set again by the next original instruction) */
         0x1e210800,                  /* fmul s0, s0, s1 */
@@ -223,8 +224,8 @@ static void patch_slowmo_bounce(Module *m){
 static void patch_fade_increment(Module *m){
     const char *e=getenv("TOTK_HIGHFPS_FIX");if(e&&!strcmp(e,"0"))return;
     const char *f=getenv("TOTK_FADE_FIX");if(f&&!strcmp(f,"0"))return;
-    uint64_t stub=((m->text_end+15)&~15ULL)+PAD_V143_FADE;
-    if(stub+PAD_V143_FADE_LEN>((m->text_end+0xfff)&~0xfffULL))runtime_fail("1.4.3 fade veneer layout");
+    uint64_t stub=PAD_V143_BASE(m)+PAD_V143_FADE;
+    if(!PAD_V143_TAIL_FITS(m)||stub+PAD_V143_FADE_LEN>PAD_V143_BASE(m)+PAD_V143_SIZE)runtime_fail("1.4.3 fade veneer layout");
     uint32_t veneer[]={
         /* stub + 0 (28 bytes): site 1 (mesh LOD fade 0x0a7ac4) */
         0x1e380008,   /* fcvtzs w8, s0 */
@@ -327,7 +328,7 @@ static void patch_bench_cam(Module *m){
     words[N-1]=branch(stub+(N-1)*4,0x62882c);
     uint32_t got;memcpy(&got,m->base+0x628828,4);
     if(got!=0xf0019a29)runtime_fail("1.4.3 benchmark camera: the camera code does not match");
-    if(stub<m->patch_off||stub+sizeof words>data||data+BENCH_CAM_DATA+112>m->size)runtime_fail("1.4.3 benchmark camera layout");
+    if(stub<m->patch_off||stub+sizeof words>PAD_V143_BASE(m)||data+BENCH_CAM_DATA+112>m->size)runtime_fail("1.4.3 benchmark camera layout");
     for(unsigned i=0;i<sizeof words;i++)if(m->base[stub+i])runtime_fail("1.4.3 benchmark camera padding not empty");
     memset(m->base+data+BENCH_CAM_DATA,0,112);
     memcpy(m->base+stub,words,sizeof words);
@@ -371,7 +372,7 @@ static void patch_lod_distance(Module *m){
                                    0x2870578,0x287200c,0x2872a30,0x2874924,0x2874cfc,0x287f53c};
     enum{N=sizeof sites/sizeof *sites,W=5};
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128;   /* after the benchmark camera */
-    if(stub+N*W*4>data||data+LOD_DATA_SLOT+4>m->size)runtime_fail("1.4.3 LOD distance layout");
+    if(stub+N*W*4>PAD_V143_BASE(m)||data+LOD_DATA_SLOT+4>m->size)runtime_fail("1.4.3 LOD distance layout");
     for(unsigned i=0;i<N*W*4;i++)if(m->base[stub+i])runtime_fail("1.4.3 LOD distance padding not empty");
     for(unsigned i=0;i<N;i++){
         uint32_t add,next;memcpy(&add,m->base+sites[i],4);memcpy(&next,m->base+sites[i]+4,4);
@@ -412,7 +413,7 @@ static void patch_far_distance(Module *m){
     if(!live_tuned())return;
     double k=env_factor("TOTK_FAR_SCALE",0.001);if(k)far_k=k;else k=far_k;
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128+12*5*4;   /* after the LOD stubs */
-    if(stub+24>data||data+FAR_DATA_SLOT+8>m->size)runtime_fail("1.4.3 render distance layout");
+    if(stub+24>PAD_V143_BASE(m)||data+FAR_DATA_SLOT+8>m->size)runtime_fail("1.4.3 render distance layout");
     for(unsigned i=0;i<24;i++)if(m->base[stub+i])runtime_fail("1.4.3 render distance padding not empty");
     static const Patch guards[]={{0x628c30,0xbd413a60,0},{0x628c38,0xbd009e80,0},{0x628c6c,0x91051268,0}};
     for(unsigned i=0;i<3;i++){uint32_t w;memcpy(&w,m->base+guards[i].off,4);if(w!=guards[i].original)runtime_fail("1.4.3 render distance: the camera code does not match");}
@@ -451,7 +452,7 @@ static void patch_fov(Module *m){
     double k=env_factor("TOTK_FOV_SCALE",0.5);if(k)fov_k=k;else k=fov_k;
     if(k>2)runtime_fail("TOTK_FOV_SCALE takes 0.5 to 2");
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128+12*5*4+24;   /* after the far stub */
-    if(stub+24>data||data+FOV_DATA_SLOT+8>m->size)runtime_fail("1.4.3 field of view layout");
+    if(stub+24>PAD_V143_BASE(m)||data+FOV_DATA_SLOT+8>m->size)runtime_fail("1.4.3 field of view layout");
     for(unsigned i=0;i<24;i++)if(m->base[stub+i])runtime_fail("1.4.3 field of view padding not empty");
     uint32_t w;memcpy(&w,m->base+0x628c3c,4);
     if(w!=0xbd413e60){fov_taken=1;fprintf(stderr,"[totk] 1.4.3 field of view: the FOV load is taken (Vert+, TOTK_ASPECT_VERT=1); the game's FOV\n");return;}
@@ -475,7 +476,14 @@ static void patch_fov(Module *m){
    scale the game clamps (main+0xf5998 width, +0xf59b8 height), stores it (+0x3d8 / +0x3f8) and makes or updates the
    cascade's textures from it at once (main+0xf5a1c -> 0xfca60; found with TOTK_SIZE_CHAIN=800x800). Each multiply
    branches to a stub that multiplies by K from the data page (+0x198), so the textures, viewports and everything sized
-   from those fields follow; K = 1 is the game's own (an exact multiply by 1). s3 was last read at 0xf5960. */
+   from those fields follow; K = 1 is the game's own (an exact multiply by 1). s3 was last read at 0xf5960.
+   That path does not size the sun's map in the world (800 x 800, array of 4, 2026-10-31): main+0xf5814 makes it from the
+   fields of the sun's entry, and the sun's cascade setup sets them (main+0x68318c, called only from main+0x67e320 with the
+   one object): the size it picks from its table, aligned to 8, stored as width and height. The align's add (main+0x683604,
+   where both ways to the size meet) branches to a stub that multiplies the size by K first, so whatever size the game
+   picks for the sun follows, and no other target is touched. The table goes up to 3072, so the product is capped at
+   8192: the map has four layers, and at 16384 their 2 GiB would overflow the int nvnTextureGetStorageSize returns.
+   s18, s19, w14 and the flags are free there: on every path each is written again before it is read. */
 #define SHADOW_DATA_SLOT 0x198u
 #if !TARGET_OS_IPHONE
 static _Atomic uint32_t *shadow_factor;
@@ -491,7 +499,7 @@ static void patch_shadow_res(Module *m){
     static const Patch sites[]={{0xf5998,0x1e220801,0x1e230821},{0xf59b8,0x1e210800,0x1e230800}};   /* fmul s1,s0,s2 / s0,s0,s1; then x K in s3 */
     static const Patch next[]={{0xf599c,0x1e380029,0},{0xf59bc,0x1e38000a,0}};   /* fcvtzs w9,s1 / w10,s0 */
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128+12*5*4+24+24;   /* after the FOV stub */
-    if(stub+32>data||data+SHADOW_DATA_SLOT+4>m->size)runtime_fail("1.4.3 shadow resolution layout");
+    if(stub+32>PAD_V143_BASE(m)||data+SHADOW_DATA_SLOT+4>m->size)runtime_fail("1.4.3 shadow resolution layout");
     for(unsigned i=0;i<32;i++)if(m->base[stub+i])runtime_fail("1.4.3 shadow resolution padding not empty");
     for(unsigned i=0;i<2;i++){uint32_t w,n;memcpy(&w,m->base+sites[i].off,4);memcpy(&n,m->base+next[i].off,4);
         if(w!=sites[i].original||n!=next[i].original)runtime_fail("1.4.3 shadow resolution: the shadow setup does not match");}
@@ -502,6 +510,19 @@ static void patch_shadow_res(Module *m){
     }
     shadow_factor=(_Atomic uint32_t *)(void *)(m->base+data+SHADOW_DATA_SLOT);factor_store(shadow_factor,k);
     for(unsigned i=0;i<2;i++){uint32_t j=branch(sites[i].off,stub+i*16);memcpy(m->base+sites[i].off,&j,4);}
+    static const Patch sun={0x683604,0x11001d6b,0};   /* add w11,w11,#7: the sun's size, before the and that aligns it */
+    uint64_t sun_stub=stub+32+48;   /* after the depth of field stubs */
+    if(sun_stub+36>PAD_V143_BASE(m))runtime_fail("1.4.3 shadow resolution layout");
+    for(unsigned i=0;i<36;i++)if(m->base[sun_stub+i])runtime_fail("1.4.3 shadow resolution padding not empty");
+    uint32_t sun_word,sun_next;memcpy(&sun_word,m->base+sun.off,4);memcpy(&sun_next,m->base+sun.off+4,4);
+    if(sun_word!=sun.original||sun_next!=0x121d7173)runtime_fail("1.4.3 shadow resolution: the sun's shadow size does not match");   /* and w19,w11,#~7 */
+    uint32_t sun_words[9]={
+        0x1c000000|(((uint32_t)((data+SHADOW_DATA_SLOT-sun_stub)>>2)&0x7ffff)<<5)|18,   /* ldr s18, K */
+        0x1e220173,0x1e320a73,0x1e38026b,    /* scvtf s19,w11; fmul s19,s19,s18; fcvtzs w11,s19 */
+        0x5284000e,0x6b0e017f,0x1a8eb16b,    /* mov w14,#8192; cmp w11,w14; csel w11,w11,w14,lt */
+        sun.original,branch(sun_stub+32,sun.off+4)};
+    memcpy(m->base+sun_stub,sun_words,sizeof sun_words);
+    uint32_t sun_jump=branch(sun.off,sun_stub);memcpy(m->base+sun.off,&sun_jump,4);
     fprintf(stderr,"[totk] 1.4.3 shadow resolution x%g (cascades %gx%g), stub +%#llx\n",k,800*k,800*k,(unsigned long long)stub);
 #endif
 }
@@ -525,7 +546,7 @@ static void patch_dof(Module *m){
     static const Patch sites[]={{0x1ec606c,0xb9400808,0},{0x1ec6180,0xa9ba7bfd,0}};   /* ldr w8,[x0,#8] / stp x29,x30,[sp,#-0x60]! */
     static const Patch next[]={{0x1ec6070,0x7100007f,0},{0x1ec6184,0xf9000bfb,0}};
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128+12*5*4+24+24+32;   /* after the shadow stubs */
-    if(stub+48>data||data+DOF_DATA_SLOT+4>m->size)runtime_fail("1.4.3 depth of field layout");
+    if(stub+48>PAD_V143_BASE(m)||data+DOF_DATA_SLOT+4>m->size)runtime_fail("1.4.3 depth of field layout");
     for(unsigned i=0;i<48;i++)if(m->base[stub+i])runtime_fail("1.4.3 depth of field padding not empty");
     for(unsigned i=0;i<2;i++){uint32_t w,n;memcpy(&w,m->base+sites[i].off,4);memcpy(&n,m->base+next[i].off,4);
         if(w!=sites[i].original||n!=next[i].original)runtime_fail("1.4.3 depth of field: the DOF requester does not match");}
@@ -1492,8 +1513,8 @@ void runtime_game_patches(Module *m) {
     { const char *ctl=getenv("TOTK_VR_CONTROL"),*hl=getenv("TOTK_VR_HEADLOOK"); if(ctl&&*ctl&&!(hl&&!strcmp(hl,"0")))setenv("TOTK_ASPECT_VERT","1",0); }
 #endif
     { static const uint64_t sites[] = {0x628c74, 0xb43460, 0x1ff04f4, 0x253fbb0};   /* camera update and setup, viewport x2 */
-      aspect_install(m, "1.4.3", sites, 4, 2, ((m->text_end + 15) & ~15ULL) + PAD_V143_ASPECT,   /* text_padding_v143.h */
-                     ((m->text_end + 15) & ~15ULL) + PAD_V143_VERT,   /* Vert+ stubs, written only when TOTK_ASPECT_VERT is on */
+      aspect_install(m, "1.4.3", sites, 4, 2, PAD_V143_BASE(m) + PAD_V143_ASPECT,   /* text_padding_v143.h */
+                     PAD_V143_BASE(m) + PAD_V143_VERT,   /* Vert+ stubs, written only when TOTK_ASPECT_VERT is on */
                      (m->file_size + 0x3fff) & ~0x3fffULL); }
 #if !TARGET_OS_IPHONE
     /* Not into the iOS export either (TOTK_EXPORT_IOS runs these patches on the Mac and embeds the code they leave): the
@@ -1682,14 +1703,31 @@ uint64_t runtime_output_res_extra_bytes(void){
     uint64_t kib=(uint64_t)ceil(113664.0*(1+grow)/1024.0)*1024-113664;return kib<<10;
 }
 /* The settings panel's picture mode is kept between runs in the file TOTK_PICTURE_MODE names (the launcher: <data>/picture-mode.txt;
-   unset: nothing is kept, as before). It holds one word: off, metalfx, native-2k, native-2k-metalfx, native-4k, native-5k, 720p or 720p-metalfx. The next start with
-   automatic output sizes begins in that mode; a size larger than this app's swapchain falls back to the largest one it
-   has (native-4k on a 2K app starts at native 2K). An explicit TOTK_OUTPUT_RES=<w>x<h> starts as it says. */
+   unset: nothing is kept, as before). A start with automatic output sizes restores the saved preset, falling back to
+   the largest size that fits the swapchain when necessary. An explicit TOTK_OUTPUT_RES=<w>x<h> starts as it says. */
+static _Atomic int picture_4k_to_5k;
+/* The graphics layer learns it as its flag "mfx_target" (nvn_mtl.m, 5120x2880 here, 0 = the window), like mfx_output, instead of calling back here:
+   nvn_mtl.m is linked into every game's runtime and only Tears of the Kingdom 1.4.3 has this file, so a reference to a
+   function of it left 1.2.1, Breath of the Wild and the Switch 2 games with an undefined symbol (after PR #2240). */
+static void picture_4k_to_5k_set(int on) {
+    extern void dm_gfx_set_flag(const char *,int);
+    atomic_store(&picture_4k_to_5k,on!=0);dm_gfx_set_flag("mfx_target",(int)(on?mfx_target_pack(5120,2880):0));
+}
+static int runtime_metalfx_5k_output(void) { return atomic_load(&picture_4k_to_5k); }
+
+static int picture_4k_to_5k_available(void) {
+#if TARGET_OS_OSX
+    return output_w >= 3840 && output_h >= 2160 && !vr_active() && vr_canvas_a() <= 0;
+#else
+    return 0;
+#endif
+}
+
 static void picture_mode_save(uint64_t size){
     const char *path=getenv("TOTK_PICTURE_MODE");if(!path||!*path)return;
     size=std_shape(size);   /* zeldaVR: the headset-shaped canvas is named by its 16:9 size */
     extern int mfxup_output_enabled(void);
-    const char *mode=mfxup_output_enabled()?(size==pack_size(2560,1440)?"native-2k-metalfx":size==pack_size(3840,2160)?"native-4k-metalfx":size==pack_size(1280,720)?"720p-metalfx":"metalfx"):
+    const char *mode=runtime_metalfx_5k_output()?"4k-to-5k-metalfx":mfxup_output_enabled()?(size==pack_size(2560,1440)?"native-2k-metalfx":size==pack_size(3840,2160)?"native-4k-metalfx":size==pack_size(1280,720)?"720p-metalfx":"metalfx"):
                      size==pack_size(5760,3240)?"native-6k":size==pack_size(5120,2880)?"native-5k":size==pack_size(2560,1440)?"native-2k":
                      size==pack_size(3840,2160)?"native-4k":size==pack_size(1280,720)?"720p":"off";
     FILE *f=fopen(path,"w");
@@ -1702,6 +1740,11 @@ static void picture_mode_restore(uint8_t *page){
     if(!fgets(mode,sizeof mode,f))mode[0]=0;
     fclose(f);mode[strcspn(mode,"\r\n")]=0;
     unsigned w=1920,h=1080;
+    if(!strcmp(mode,"4k-to-5k-metalfx")){
+        picture_4k_to_5k_set(picture_4k_to_5k_available() &&
+                             !getenv("TOTK_MFX_OUTPUT") && !getenv("TOTK_MFX_UPSCALE"));
+        strcpy(mode,"native-4k");
+    }
     if(!strcmp(mode,"native-4k-metalfx")){extern void dm_gfx_set_flag(const char *,int);dm_gfx_set_flag("mfx_output",1);dm_gfx_set_flag("mfx_upscale",1);strcpy(mode,"native-4k");}
     if(!strcmp(mode,"native-6k")&&!vr_big_fits(OUTPUT_MODE_NATIVE_6K))strcpy(mode,"native-4k");   /* zeldaVR: a swapchain too small for 6K starts in 4K */
     if(!strcmp(mode,"native-6k")){w=5760;h=3240;}
@@ -1719,8 +1762,8 @@ static void picture_mode_restore(uint8_t *page){
 }
 static void patch_output_res(Module *m){
     unsigned w,h;if(!runtime_output_res(&w,&h))return;
-    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->text_end+15)&~15ULL)+PAD_V143_OUTPUT;
-    if(data+0x4000!=m->size||stub+PAD_V143_OUTPUT_LEN>((m->text_end+0x3fff)&~0x3fffULL))runtime_fail("1.4.3 output patch layout");
+    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=PAD_V143_BASE(m)+PAD_V143_OUTPUT;
+    if(data+0x4000!=m->size||!PAD_V143_TAIL_FITS(m)||stub+PAD_V143_OUTPUT_LEN>PAD_V143_BASE(m)+PAD_V143_SIZE)runtime_fail("1.4.3 output patch layout");
     const Patch guards[]={
         {0xbdb578,0xd280f008,0},{0xbdb584,0xf2c08708,0},
         {0x3dcb28,0xd360fc64,0},{0x3dcb2c,0xf9028663,0},{0x3dcb30,0xd001ac08,0}};
@@ -1909,6 +1952,10 @@ int runtime_output_native(int mode,unsigned *w,unsigned *h){
     if(!output_page)return 0;
     if(vr_canvas_a()>0&&vr_big_mode(mode,w,h))return 1;   /* zeldaVR: offered in VR, maybe from the next start (vr_big_fits) */
     if(mode==OUTPUT_MODE_NATIVE_5K){if(output_w<5120||output_h<2880)return 0;*w=5120;*h=2880;return 1;}
+    if(mode==OUTPUT_MODE_4K_TO_5K_METALFX){
+        if(!picture_4k_to_5k_available())return 0;
+        *w=3840;*h=2160;return 1;
+    }
     if(mode==OUTPUT_MODE_NATIVE_4K){if(output_w<3840||output_h<2160)return 0;*w=3840;*h=2160;return 1;}   /* a native 4K app */
     if(mode!=OUTPUT_MODE_NATIVE&&mode!=OUTPUT_MODE_NATIVE_METALFX)return 0;
     if(output_w>2560){*w=2560;*h=1440;return 1;}   /* a 4K app's 2K stays 2560x1440 */
@@ -1920,6 +1967,7 @@ int runtime_output_modes(void){
     return 1<<OUTPUT_MODE_OFF|1<<OUTPUT_MODE_METALFX|1<<OUTPUT_MODE_720P|1<<OUTPUT_MODE_720P_METALFX|1<<OUTPUT_MODE_NATIVE|1<<OUTPUT_MODE_NATIVE_METALFX|
            (output_w>=3840&&output_h>=2160?1<<OUTPUT_MODE_NATIVE_4K:0)|
            (output_w>=5120&&output_h>=2880?1<<OUTPUT_MODE_NATIVE_5K:0)|
+           (picture_4k_to_5k_available()?1<<OUTPUT_MODE_4K_TO_5K_METALFX:0)|
            (vr_canvas_a()>0?1<<OUTPUT_MODE_NATIVE_4K|1<<OUTPUT_MODE_NATIVE_4K_METALFX|1<<OUTPUT_MODE_NATIVE_6K:0);
 }
 int runtime_output_mode(void){
@@ -1929,6 +1977,7 @@ int runtime_output_mode(void){
     uint64_t now=std_shape(atomic_load((_Atomic uint64_t *)(void *)(output_page+32)));   /* zeldaVR: by its 16:9 size */
     if(now==pack_size(1280,720))return mfxup_output_enabled()?OUTPUT_MODE_720P_METALFX:OUTPUT_MODE_720P;
     if(now==pack_size(5760,3240))return OUTPUT_MODE_NATIVE_6K;
+    if(now==pack_size(3840,2160)&&runtime_metalfx_5k_output())return OUTPUT_MODE_4K_TO_5K_METALFX;
     if(now==pack_size(3840,2160)&&vr_canvas_a()>0&&mfxup_output_enabled())return OUTPUT_MODE_NATIVE_4K_METALFX;
     if(now==pack_size(5120,2880)&&!mfxup_output_enabled())return OUTPUT_MODE_NATIVE_5K;
     if(now==pack_size(3840,2160)&&!mfxup_output_enabled())return OUTPUT_MODE_NATIVE_4K;
@@ -1944,11 +1993,12 @@ int runtime_output_mode_set(int mode){
                 mode==OUTPUT_MODE_NATIVE_6K?"native 6K":mode==OUTPUT_MODE_NATIVE_4K?"native 4K":"4K + MetalFX",mode==OUTPUT_MODE_NATIVE_6K?"only":"in full",output_w,output_h);
         if(mode==OUTPUT_MODE_NATIVE_6K)return 1;   /* 4K: until then as large as the swapchain allows, as before */
     }
-    if(mode==OUTPUT_MODE_720P||mode==OUTPUT_MODE_720P_METALFX){w=1280;h=720;}else if(mode==OUTPUT_MODE_NATIVE||mode==OUTPUT_MODE_NATIVE_METALFX||mode==OUTPUT_MODE_NATIVE_4K||mode==OUTPUT_MODE_NATIVE_5K||mode==OUTPUT_MODE_NATIVE_4K_METALFX||mode==OUTPUT_MODE_NATIVE_6K)runtime_output_native(mode,&w,&h);
+    if(mode==OUTPUT_MODE_720P||mode==OUTPUT_MODE_720P_METALFX){w=1280;h=720;}else if(mode==OUTPUT_MODE_NATIVE||mode==OUTPUT_MODE_NATIVE_METALFX||mode==OUTPUT_MODE_NATIVE_4K||mode==OUTPUT_MODE_NATIVE_5K||mode==OUTPUT_MODE_4K_TO_5K_METALFX||mode==OUTPUT_MODE_NATIVE_4K_METALFX||mode==OUTPUT_MODE_NATIVE_6K)runtime_output_native(mode,&w,&h);
     output_size_set(pack_size(w,h));
     int mfx=mode==OUTPUT_MODE_METALFX||mode==OUTPUT_MODE_NATIVE_METALFX||mode==OUTPUT_MODE_NATIVE_4K_METALFX||mode==OUTPUT_MODE_720P_METALFX;
     dm_gfx_set_flag("mfx_output",mfx);dm_gfx_set_flag("mfx_upscale",mfx);
-    fprintf(stderr,"[totk] picture: %s\n",mode==OUTPUT_MODE_NATIVE_6K?"native 6K":mode==OUTPUT_MODE_NATIVE_4K_METALFX?"native 4K, MetalFX to the headset":mode==OUTPUT_MODE_NATIVE_5K?"native 5K":mode==OUTPUT_MODE_NATIVE_4K?"native 4K":mode==OUTPUT_MODE_720P?"720p":mode==OUTPUT_MODE_720P_METALFX?"720p, MetalFX to the window":mode==OUTPUT_MODE_NATIVE_METALFX?"native 2K, MetalFX to the window":
+    picture_4k_to_5k_set(mode==OUTPUT_MODE_4K_TO_5K_METALFX);
+    fprintf(stderr,"[totk] picture: %s\n",mode==OUTPUT_MODE_NATIVE_6K?"native 6K":mode==OUTPUT_MODE_NATIVE_4K_METALFX?"native 4K, MetalFX to the headset":mode==OUTPUT_MODE_4K_TO_5K_METALFX?"4K, MetalFX to 5K":mode==OUTPUT_MODE_NATIVE_5K?"native 5K":mode==OUTPUT_MODE_NATIVE_4K?"native 4K":mode==OUTPUT_MODE_720P?"720p":mode==OUTPUT_MODE_720P_METALFX?"720p, MetalFX to the window":mode==OUTPUT_MODE_NATIVE_METALFX?"native 2K, MetalFX to the window":
             mode==OUTPUT_MODE_NATIVE?"native":mode==OUTPUT_MODE_METALFX?"MetalFX 2K":"off (1080p)");
     picture_mode_save(atomic_load((_Atomic uint64_t *)(void *)(output_page+32)));
     return 1;

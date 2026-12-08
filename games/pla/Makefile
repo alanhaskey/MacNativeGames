@@ -18,6 +18,10 @@ OUT := $(WORK)/build
 PY ?= python3
 NATIVE_OPT ?= -O2
 MACOS_MIN := -mmacosx-version-min=26.0
+# The host's bundle id (runtime/game_info.plist), as Tears of the Kingdom's and Super Mario Odyssey's: Metal's archive builder
+# then works in a cache folder of its own, which the pipeline archive needs to write (totk_pipeline_archive_folders.h; the
+# pipeline-archive mode the iPhone build runs, games/totk/ios/tools/device_pipelines.py).
+GAME_INFO := -Wl,-sectcreate,__TEXT,__info_plist,runtime/game_info.plist
 
 GFX_SRC := $(wildcard third_party/d2r_gfx/gfx/nvn/*.c third_party/d2r_gfx/gfx/nvn/*.m third_party/d2r_gfx/gfx/nvn/*.S third_party/d2r_gfx/gfx/tex/*.c third_party/d2r_gfx/gfx/tex/*.m)
 GFX_OBJECTS := $(patsubst %,$(OUT)/obj/%.o,$(GFX_SRC))
@@ -45,8 +49,8 @@ $(OUT)/obj/%.o: % $(GFX_HEADERS) Makefile | check-paths
 	@mkdir -p "$(dir $@)"
 	xcrun clang $(MACOS_MIN) $(NATIVE_OPT) -g -Wall -Wextra $(GFX_FLAGS) -c "$<" -o "$@"
 
-$(OUT)/pla-native: $(RUNTIME_SRC) $(RUNTIME_HEADERS) $(GENERATED) $(GFX_OBJECTS) Makefile
-	xcrun clang $(MACOS_MIN) -std=c11 $(NATIVE_OPT) -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+$(OUT)/pla-native: $(RUNTIME_SRC) $(RUNTIME_HEADERS) $(GENERATED) $(GFX_OBJECTS) runtime/game_info.plist Makefile
+	xcrun clang $(MACOS_MIN) -std=c11 $(NATIVE_OPT) $(GAME_INFO) -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
 	  -DSCENECAP_HOOKS=$(SCENECAP) \
 	  -Ithird_party/d2r_gfx/gfx/nvn/include -I$(OUT) -I$(OPUS_PREFIX)/include/opus -I$(VPX_PREFIX)/include \
 	  $(RUNTIME_SRC) $(GFX_OBJECTS) $(OPUS_PREFIX)/lib/libopus.a $(VPX_PREFIX)/lib/libvpx.a \
@@ -106,6 +110,7 @@ mods:
 # folder, which it names in Info.plist (PLAWorkFolder): nothing large is copied. Its icon comes from the game's own
 # control data (GAME=<card image> KEYS=<prod.keys>), or the app goes without one.
 APP ?= $(abspath $(WORK)/..)/Pokemon Legends Arceus.app
+SIGN ?= 1
 GAME ?=
 KEYS ?=
 $(OUT)/launcher: app/launcher.m Makefile | check-paths
@@ -148,8 +153,11 @@ app: check-new-app runtime shader-tools $(OUT)/launcher $(OUT)/AppIcon.icns
 	  '</dict></plist>' > "$(APP)/Contents/Info.plist"
 	# Two passes: the seal of a 12 GB Resources tree can still be open when the first pass returns (Spotlight/Finder
 	# touch the new bundle), and codesign -v then reports "signature indicates resources must be present".
-	codesign --force $(if $(PLA_DEV),,--deep) --sign - "$(APP)"   # a portable bundle seals the game data too, so it needs --deep
-	codesign --force $(if $(PLA_DEV),,--deep) --sign - "$(APP)"
+	# The bundle ID as the designated requirement (build_app.sign_app). SIGN=0 (build.py, MNG Launcher's build) leaves the
+	# signing to the caller, which adds its own Info.plist keys first.
+	if [ "$(SIGN)" != 0 ]; then \
+	  codesign --force $(if $(PLA_DEV),,--deep) --sign - -r='designated => identifier "org.macnativegames.pla"' "$(APP)" && \
+	  codesign --force $(if $(PLA_DEV),,--deep) --sign - -r='designated => identifier "org.macnativegames.pla"' "$(APP)"; fi   # a portable bundle seals the game data too, so it needs --deep
 	@echo "built $(APP) (self-contained: game data inside Contents/Resources/Work; PLA_DEV=1 builds the development bundle that reads $(abspath $(WORK)))"
 
 clean:

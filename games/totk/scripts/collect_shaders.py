@@ -8,7 +8,9 @@ A player's game writes the shaders and pipelines its list lacks to a contributio
 keeps each row once per game with the installs and game versions that sent it. This is the only way contributions come
 in (user 2026-11-12: the GitHub issues players used to attach the file to are no longer read). --inbox <url> merges the
 rows the inbox holds; --mark-inbox <ref> (with --apply, after the lists are committed) tells the inbox those rows are done.
-The inbox's admin token is read from SHADER_INBOX_TOKEN.
+The inbox's admin token is read from SHADER_INBOX_TOKEN. --file <game>=<path> merges a contribution file at hand the same
+way (2026-11-18, user: "搜集 issue里的": players of older apps still post the file with their reports; it is fetched by
+hand, this script reads only the files it is given); <game> auto names the game whose keys hold most of the file's shaders.
 
 Which list a row goes to is decided by what it names, never by who sent it (user 2026-11-12: "根治"). A shader key is the
 SHA-256 of a shader's control section and code (the runtime's), so the keys a game's files hold say which game a shader is
@@ -18,10 +20,19 @@ do not name every shader it plays, from what its list already names. The game th
   2. else a row exactly one other game holds every shader of is that game's (a file can hold another game's rows);
   3. else a row several other games hold is left out: no one can tell whose it is;
   4. else (no game holds it) it is the named game's, a shader new to its list, unless the named game's seeds name every
-     shader the game has (COMPLETE): a row outside them is not that game's, whoever sent it, and stays in the inbox.
+     shader the game has (COMPLETE): a row outside them is not that game's, whoever sent it, and is set aside.
 2026-11-11: an Ocarina of Time install sent 418 Tears of the Kingdom pipelines (414 of them byte for byte in Tears of the
 Kingdom's list), and the merge, trusting the app's game, put them in Ocarina of Time's list. A COMPLETE game's list is
 checked whole as well: rows outside its seeds leave it with --apply (to the game that holds them, when one does).
+
+A Switch 2 game's keys follow a named rule (nvn_ctl.h NVN2_KEY_RULE); an app made before the rule sends keys of the older
+one, which name a shader of the lists only where both rules give it one key. What a row names comes first there too
+(merge_switch_2): a row whose shaders a Switch 2 game of the lists' rule holds is taken whatever app sent it; only for a
+row none of them holds does the app's build decide (current rule, older rule, or a build that says neither).
+
+A row the merge does not take is set aside in the inbox with its reason (ASIDE: an older shader key rule, several games'
+shaders, or no game's), out of the rows waiting to merge, and looked at again in every merge: a seed or a rule since may
+place it (2026-11-30: 306 Ocarina of Time and 239 Bananza rows of an older key rule had stayed "waiting" for weeks).
 
 Rows the built-in variants of a seed of the same game serve are dropped (the list keeps only non-default variants; user
 2026-10-22). Every game keeps its own list (user 2026-10-28: "每个游戏支持自己的着色器清单 收到自己游戏里 不要混了");
@@ -41,13 +52,15 @@ from pathlib import Path
 
 TOTK = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOTK / 'scripts'))
-from shader_list import KEY, NAME, ShaderList, answers_suffix, canonical, listed_answers, warm_row  # noqa: E402
+from shader_list import KEY, NAME, PIPELINE, VARIANT, ShaderList, answers_suffix, canonical, listed_answers, pipeline_key, unpack_key, warm_row  # noqa: E402
 from prepare_shader_seed import builtin_serves  # noqa: E402
-from ns2_shader_corpus import KEY_RULE, KEY_RULE_HEADER, list_key_rule  # noqa: E402
+from ns2_shader_corpus import KEY_RULE, KEY_RULE_HEADER, OLDER_KEY_RULES, list_key_rule  # noqa: E402
 
-TITLES = {'totk': 'Tears of the Kingdom', 'botw': 'Breath of the Wild', 'odyssey': 'Super Mario Odyssey',
+TITLES = {'tmnt': "Teenage Mutant Ninja Turtles: Shredder's Revenge", 'totk': 'Tears of the Kingdom', 'botw': 'Breath of the Wild', 'odyssey': 'Super Mario Odyssey',
           'ssbu': 'Super Smash Bros. Ultimate', 'wonder': 'Super Mario Bros. Wonder', 'mvdk': 'Mario vs. Donkey Kong',
-          'dkb': 'Donkey Kong Bananza', 'pokopia': 'Pokémon Pokopia', 'oot': 'Ocarina of Time'}
+          'dkb': 'Donkey Kong Bananza', 'pokopia': 'Pokémon Pokopia', 'oot': 'Ocarina of Time',
+          'fefw': "Fire Emblem: Fortune's Weave",   # games/fefw (PR #2471): its own list tools, like Ocarina of Time's
+          'mk8dx': 'Mario Kart 8 Deluxe'}   # games/mk8dx's seed reads its list; not games/rdr's (its seed takes its own rules)
 # Each game's list, by the game's id in the inbox (its lib/validate.js GAMES and the apps' GAME_INBOX_ID)
 GAMES = {game: TOTK.parent / game / 'assets/shader_list.tsv' for game in TITLES}
 GAMES['totk'] = TOTK / 'assets/shader_list.tsv'
@@ -68,8 +81,16 @@ IDENTITY = 'game-shader-keys.json'
 SEED_GAMES = SEEDED + COMPLETE   # the games --seed and --keys can name
 # Games whose own shader_list.py merges a file into their list (its "merge"): Ocarina of Time's list has rows this script does
 # not know (M, mesh pipelines) and keeps the bind state (A row) of every pipeline it names, which only a whole file gives.
-OWN_SCRIPT = {'oot': TOTK.parent / 'oot/scripts/shader_list.py'}
+OWN_SCRIPT = {'oot': TOTK.parent / 'oot/scripts/shader_list.py', 'fefw': TOTK.parent / 'fefw/scripts/shader_list.py'}
 _MODULES = {}
+# Why the merge sets an inbox row aside (the inbox's ASIDE_REASONS, MacNativeGamesWeb shader-inbox/lib/store.js): its keys
+# follow an older shader key rule than the game's lists; several games hold its shaders; no game here holds them.
+OLD_RULE, SHARED, UNRECOGNIZED = 'old-key-rule', 'shared', 'unrecognized'
+# Builds that keyed a game's shaders by another game's rule: (the commit that began it, the commit that ended it). Ocarina
+# of Time built the shared graphics layer from f8b7dfbd (2026-11-13 00:46) and took Bananza's and Pokopia's rule with it
+# (nvn_ctl.h) until 6dd9ab5c (02:59) gave it its own back. All 306 of its rows the inbox still held on 2026-11-30 came from
+# one install of d763c68, between the two.
+FOREIGN_RULE_BUILDS = {'oot': ('f8b7dfbddb55d09c32318009df3b3e4300398b8c', '6dd9ab5cb678366f082ff0e4a80c59a7b825b855')}
 
 
 def own_module(game):
@@ -89,17 +110,22 @@ def load_list(game, path):
 
 def contribution_items(text):
     """([(line, item)], lines dropped) from a contribution's text: item ('V', (key, canonical deps)) for a shader and its
-    bind state, ('P', warm row) for a render pipeline (R, B with its border recipe, T with its tile reads; nvn_mtl.m
-    pso_contribute); each item once, with the first line that gave it. Comments and blank lines are not counted."""
+    bind state, ('P', warm row) for a pipeline (R, B with its border recipe, T with its tile reads, C a compute pipeline,
+    M a mesh pipeline with its task shader or '-'; nvn_mtl.m pso_contribute); each item once, with the first line that
+    gave it. Comments and blank lines are not counted. C and M since 2026-11-30: the runtime contributed neither and this
+    dropped both (97 of the 100 mesh pipelines one Mac had drawn were in no list)."""
     items, seen, dropped = [], set(), 0
     for line in text.splitlines():
         if not line.strip() or line.startswith('#'):
             continue
         fields = line.split('\t')
         item = None
-        if fields[0] in ('R', 'B', 'T'):
+        if fields[0] in ('R', 'B', 'T', 'C'):
             row = warm_row(fields)
             item = ('P', row) if row else None
+        elif fields[0] == 'M':
+            item = ('P', mesh_row(fields))
+            item = item if item[1] else None
         elif len(fields) == 3 and fields[0] == 'V' and KEY.match(fields[1]):
             try:
                 deps = canonical(json.loads(fields[2]))   # None: not a bind state the translator takes
@@ -114,6 +140,15 @@ def contribution_items(text):
     return items, dropped
 
 
+def mesh_row(fields):
+    """('M', task variant or '-', key as hex) from an M row's fields (the runtime writes it hex, a list keeps it packed),
+    as Ocarina of Time's shader_list.py warm_row reads it; None when it is not one."""
+    if len(fields) < 3 or not (fields[1] == '-' or VARIANT.match(fields[1])):
+        return None
+    key = unpack_key(fields[2])
+    return ('M', fields[1], pipeline_key(key)) if PIPELINE.match(key) else None
+
+
 def key_source(spec):
     """(game, shader keys, complete) from a prepared seed folder or from "<game>=<file>" (a JSON list of keys, or a
     shader-keys.json). complete: the keys are every shader the game ships. A seed folder's game-shader-keys.json (a Switch 2
@@ -124,14 +159,11 @@ def key_source(spec):
     game, _, path = spec.partition('=') if '=' in spec else ('', '', spec)
     if game and game not in SEED_GAMES:
         raise ValueError(f'{spec}: the game is one of {", ".join(SEED_GAMES)}')
-    p, identity = Path(path), None
+    p, identity, folder = Path(path), None, None
     if p.is_dir():
+        folder = p
         if (p / IDENTITY).is_file():
             identity = json.loads((p / IDENTITY).read_text())
-            rule = json.loads((p / 'seed-manifest.json').read_text()).get('shader_key_rule')
-            if rule != KEY_RULE:   # its keys and the lists' would name no shader in common
-                raise ValueError(f'{path}: a seed of shader key rule {rule or "(none recorded)"}, the lists use {KEY_RULE}: '
-                                 'make the seed again (update_runtime.py --seed)')
         p = p / 'shader-keys.json'
         if not p.is_file():
             raise ValueError(f'{path}: no shader-keys.json (a seed made before 2026-10-22); prepare the seed again')
@@ -148,6 +180,14 @@ def key_source(spec):
                 or ('totk' if version.startswith('v') else ''))
         if not game:
             raise ValueError(f'{path}: the version does not say which game; give it as <game>=<file>')
+    if folder is not None and game in NS2_VERSIONS.values():
+        # with or without its game-shader-keys.json: these keys place inbox rows whatever app sent them
+        # (held_under_the_rule), and with keys of another rule they and the lists would name no shader in common
+        manifest = folder / 'seed-manifest.json'
+        rule = json.loads(manifest.read_text()).get('shader_key_rule') if manifest.is_file() else None
+        if rule != KEY_RULE:
+            raise ValueError(f'{path}: a seed of shader key rule {rule or "(none recorded)"}, the lists use {KEY_RULE}: '
+                             'make the seed again (update_runtime.py --seed)')
     if not all(isinstance(k, str) and KEY.match(k) for k in keys):
         raise ValueError(f'{path}: not a list of shader keys')
     return game, set(keys), identity is not None or game not in NS2_VERSIONS.values()
@@ -162,9 +202,16 @@ def pipeline_shaders(row):
 
 
 def item_shaders(item):
-    """The shader keys a contribution item names (none for a pipeline whose key names no variant)."""
+    """The shader keys a contribution item names (none for a pipeline whose key names no variant): a compute pipeline its
+    shader, a mesh pipeline its mesh and fragment shaders and its task shader."""
     kind, value = item
-    return [value[0]] if kind == 'V' else pipeline_shaders(value)
+    if kind == 'V':
+        return [value[0]]
+    if value[0] == 'C':
+        return [value[1][:64]]
+    if value[0] == 'M':
+        return pipeline_shaders(('R', value[2])) + ([value[1][:64]] if value[1] != '-' else [])
+    return pipeline_shaders(value)
 
 
 def row_shaders(game, row):
@@ -222,7 +269,10 @@ def merge_items(game, items, lists, seeds):
         return (f'{game} {rows} rows ({new} new'
                 + (f', {refused} warm rows naming bind states no file gives' if refused else '') + ')')
     variants = {value for (_, (kind, value)) in items if kind == 'V'}
-    pipes = [value for (_, (kind, value)) in items if kind == 'P']
+    # a mesh pipeline is Ocarina of Time's: the shared shader_list.py cannot keep an M row, so only a game with its own
+    # merge (OWN_SCRIPT, above) takes one
+    meshes = sum(1 for (_, (kind, value)) in items if kind == 'P' and value[0] == 'M')
+    pipes = [value for (_, (kind, value)) in items if kind == 'P' and value[0] != 'M']
     builtin = {r for r in variants if any(builtin_serves(s, *r) for s in seeds.get(game, []))}
     new = (variants - builtin) - shared.variants
     for key, deps in variants - builtin:
@@ -239,30 +289,36 @@ def merge_items(game, items, lists, seeds):
     return (f'{game} {len(variants)} rows ({len(new)} new, {len(builtin)} default dropped), '
             f'{len(pipes)} pipeline rows ({len(new_pipes)} new'
             + (f', {len(refused)} naming bind states the file does not give: an older game version wrote it' if refused else '')
-            + ')')
+            + ')' + (f'; {meshes} mesh rows left out (only a game with its own merge keeps them)' if meshes else ''))
 
 
 def merge_text(label, text, named, lists, keys, seeds):
-    """Merge one contribution text the app of game `named` sent: (report line, set of its lines left where they are)."""
+    """merge_rows under a label: (report line, {line of the text not taken: why})."""
+    report, left = merge_rows(text, named, lists, keys, seeds)
+    return label + '; ' + report, left
+
+
+def merge_rows(text, named, lists, keys, seeds):
+    """Merge one contribution text the app of game `named` sent: (its report, {line not taken: why}, SHARED or
+    UNRECOGNIZED)."""
     items, dropped = contribution_items(text)
-    to, left, counts = {}, set(), {'other': 0, 'shared': 0, 'outside': 0}
+    to, left, counts = {}, {}, {'other': 0, 'shared': 0, 'outside': 0}
     for line, item in items:
         game, why = owner(item_shaders(item), named, keys)
         if why in counts:
             counts[why] += 1
         if game is None:
-            if why == 'outside':
-                left.add(line)
+            left[line] = SHARED if why == 'shared' else UNRECOGNIZED
             continue
         to.setdefault(game, []).append((line, item))
     parts = [merge_items(game, game_items, lists, seeds) for game, game_items in to.items()]
     for game in to:
         if game not in COMPLETE:   # what a game without a full seed merged names its shaders for later rows
             keys[game] |= list_keys(game, lists[game])
-    line = (label + '; ' + ('; '.join(parts) or 'nothing')
+    line = (('; '.join(parts) or 'nothing')
             + (f'; {counts["other"]} rows of another game\'s shaders went to it' if counts['other'] else '')
-            + (f'; {counts["shared"]} rows several games share (left out)' if counts['shared'] else '')
-            + (f'; {counts["outside"]} rows of shaders no game here has and outside {named}\'s full seed (left in the inbox)'
+            + (f'; {counts["shared"]} rows several games share (set aside)' if counts['shared'] else '')
+            + (f'; {counts["outside"]} rows of shaders no game here has and outside {named}\'s full seed (set aside)'
                if counts['outside'] else '')
             + (f'; {dropped} lines dropped' if dropped else ''))
     return line, left
@@ -330,18 +386,27 @@ def inbox_call(base, token, path, payload=None):
 
 
 def inbox_pending(base, token, game):
-    """Every row of a game the inbox holds and no merge has taken yet: [{id, kind, body, players, versions, platforms}]."""
-    rows, after = [], 0
-    while True:
-        data = inbox_call(base, token, f'/v1/export?game={game}&after={after}&limit={INBOX_PAGE}')
-        rows += data['rows']
-        if not data['next']:
-            return rows
-        after = data['next']
+    """Every row of a game the inbox holds and no merge has taken: the new ones and those an earlier merge set aside (looked
+    at again), in the inbox's order: [{id, kind, body, players, versions, builds, sources, platforms, aside}], aside the
+    reason a row was set aside (None: a new row; no aside at all: an inbox that cannot set rows aside, which answers with
+    its new rows whatever the status asked, so a row is kept once)."""
+    rows = {}
+    for status in ('new', 'aside'):
+        after = 0
+        while True:
+            data = inbox_call(base, token, f'/v1/export?game={game}&status={status}&after={after}&limit={INBOX_PAGE}')
+            for row in data['rows']:
+                rows.setdefault(row['id'], row)
+            if not data['next']:
+                break
+            after = data['next']
+    return sorted(rows.values(), key=lambda row: int(row['id']))
 
 
 NVN_CTL = TOTK / 'third_party/d2r_gfx/gfx/nvn/nvn_ctl.h'
 _BUILD_RULE = {}
+_HAS_COMMIT = {}
+_OLDER_KEYS = {}
 
 
 def key_rule_commit():
@@ -366,39 +431,201 @@ def build_rule(build, since):
     return _BUILD_RULE[build, since]
 
 
-def split_by_key_rule(pending, since):
-    """A Switch 2 game's inbox rows as (taken, old, unknown): sent by an app of the current key rule, only by apps of an
-    older one (their keys name no shader of the lists and seeds: marked done unmerged, never merged), or by apps this
-    repository cannot place (left in the inbox). An export without builds (an inbox before 2026-11-12) places none."""
-    taken, old, unknown = [], [], []
-    for row in pending:
-        rules = {build_rule(b, since) for b in row.get('builds') or []}
-        (taken if 'yes' in rules else old if rules == {'no'} else unknown).append(row)
-    return taken, old, unknown
+def sent_under(row, since):
+    """What the apps that sent a Switch 2 row say of the rule of its keys, over its senders: 'yes' (KEY_RULE), 'no'
+    (an older rule) or 'unknown'. A sender names the rule its contribution file was written with (apps since 2026-11-25:
+    the file's "# Shader key rule:" line, totk_shader_contrib.h; the inbox's export pairs it with the build in sources,
+    [build, rule]): that is the row's rule, whatever build sent it. A name that is neither KEY_RULE nor one of
+    OLDER_KEY_RULES (a fork's rule, or the next one before the lists move to it) says nothing here: 'unknown', so the row
+    waits instead of being marked done for good. A sender that named no rule is placed by its build (build_rule), a
+    guess: a row an older app wrote goes out under the newer app's build once the player updates. An export without
+    sources (an inbox before 2026-11-25) has only builds."""
+    sources = row.get('sources') or [[build, None] for build in row.get('builds') or []]
+    named = lambda rule: 'yes' if rule == KEY_RULE else 'no' if rule in OLDER_KEY_RULES else 'unknown'
+    return {named(rule) if rule else build_rule(build, since) for build, rule in sources}
+
+
+def held_under_the_rule(body, keys):
+    """Whether an inbox row names shaders and, for each thing it names, one Switch 2 game of the lists' key rule holds
+    every shader of it. Those games' keys are of KEY_RULE (key_source refuses a seed of another rule, main a list of
+    another). Each rule hashes the same bytes of a shader, some fixed control fields as zero, so two rules give a shader
+    one key only where the fields they differ in are zero: a key these games hold names that shader whatever rule the
+    sending app follows. Another game's keys say nothing here: Ocarina of Time's follow the rule Bananza and Pokopia left
+    (nvn_ctl.h), and its seed records none."""
+    items, dropped = contribution_items(body)
+    if not items or dropped:
+        return False
+    ruled = [keys[game] for game in NS2_VERSIONS.values()]
+    named = [item_shaders(item) for _, item in items]
+    return all(shaders and any(all(s in k for s in shaders) for k in ruled) for shaders in named)
+
+
+def older_rule_keys(game):
+    """The shader keys a Switch 2 game's list named just before the lists moved to KEY_RULE (its list at the parent of
+    key_rule_commit, from git): keys of the older rule. Empty when the rule is not committed or the list did not exist."""
+    if game not in _OLDER_KEYS:
+        since, found = key_rule_commit(), set()
+        if since:
+            path = GAMES[game].relative_to(TOTK.parents[1]).as_posix()
+            out = subprocess.run(['git', '-C', str(TOTK), 'show', f'{since}^:{path}'], capture_output=True, text=True)
+            if out.returncode == 0:
+                with tempfile.TemporaryDirectory() as folder:
+                    old = Path(folder) / 'shader_list.tsv'
+                    old.write_text(out.stdout)
+                    found = list_keys(game, load_list(game, old))
+        _OLDER_KEYS[game] = found
+    return _OLDER_KEYS[game]
+
+
+def held_by_the_older_rule(game, body):
+    """Whether every thing an inbox row names is of shaders the game's list named under the older key rule
+    (older_rule_keys): a row an app of that rule sent, whatever its build says. 2026-11-30: 239 Bananza rows from iPhones
+    (build "1", no commit) had waited since 2026-11-12; all 235 of their keys were in that list, none in today's."""
+    items, dropped = contribution_items(body)
+    older = older_rule_keys(game)
+    named = [item_shaders(item) for _, item in items]
+    return bool(items) and not dropped and all(shaders and all(s in older for s in shaders) for shaders in named)
+
+
+def has_commit(build, commit):
+    """Whether an app made from source commit `build` has `commit`: True, False, or None (no commit here)."""
+    if (build, commit) not in _HAS_COMMIT:
+        found = 128
+        if re.fullmatch(r'[0-9a-f]{7,40}', build or ''):
+            found = subprocess.run(['git', '-C', str(TOTK), 'merge-base', '--is-ancestor', commit, build],
+                                   capture_output=True).returncode
+        _HAS_COMMIT[build, commit] = {0: True, 1: False}.get(found)
+    return _HAS_COMMIT[build, commit]
+
+
+def of_a_foreign_rule(game, row):
+    """Whether every app that sent a row keyed the game's shaders by another game's rule (FOREIGN_RULE_BUILDS): a build
+    with the first commit and not the last, naming no rule (the apps that name theirs came later)."""
+    window = FOREIGN_RULE_BUILDS.get(game)
+    sources = row.get('sources') or [[build, None] for build in row.get('builds') or []]
+    return bool(window and sources) and all(
+        rule is None and has_commit(build, window[0]) is True and has_commit(build, window[1]) is False
+        for build, rule in sources)
+
+
+def merge_switch_2(game, pending, lists, keys, seeds):
+    """Merge a Switch 2 game's inbox rows, whose keys follow a named rule (nvn_ctl.h NVN2_KEY_RULE): (report line, ids of
+    the rows done). What a row names comes before its app's build (2026-11-25: 1,812 Bananza and 157 Pokopia rows had
+    stayed in the inbox for a build that is no commit here: the CFBundleVersion an app without MNGSourceCommit reports,
+    an iPhone's "1", a fork's commit; 1,571 and 157 of them named only shaders their game holds), and the rule an app
+    names comes before its build (sent_under):
+      1. the rows an app of the current rule sent are merged first: what they bring names the game's shaders for the rest;
+      2. a row the rule's games hold (held_under_the_rule) is merged whatever app sent it;
+      3. a row only apps of an older rule sent, of shaders none of them holds, names nothing: set aside (OLD_RULE);
+      4. a row of apps this repository cannot place (a fork, a build outside git, an export without builds), of shaders
+         none of them holds: of the older rule when the game's list named them all under it (held_by_the_older_rule),
+         else set aside as UNRECOGNIZED: a new shader of the game or a key of another rule, nothing says which.
+    (report line, ids of the rows merged, {id of a row set aside: why})."""
+    since = key_rule_commit()
+    rules = [sent_under(row, since) for row in pending]
+    text = lambda rows: ''.join(row['body'] + '\n' for row in rows)
+    current = [row for row, sent in zip(pending, rules) if 'yes' in sent]
+    reports, left = [], {}
+    if current:
+        report, left = merge_rows(text(current), game, lists, keys, seeds)
+        reports.append(report)
+    held, old, unknown = [], [], []
+    for row, sent in zip(pending, rules):
+        if 'yes' not in sent:
+            (held if held_under_the_rule(row['body'] + '\n', keys) else old if sent == {'no'} else unknown).append(row)
+    if held:
+        report, more = merge_rows(text(held), game, lists, keys, seeds)
+        reports.append(report)
+        left |= more
+    older = [row for row in unknown if held_by_the_older_rule(game, row['body'] + '\n')]
+    unknown = [row for row in unknown if row not in older]
+    taken = {id(row) for row in current + held}
+    players = max((row['players'] for row in current + held), default=0)
+    label = (f"inbox {game}: {len(taken)} rows (most-sent row from {players} installs)"
+             + (f', {len(held)} placed by the shaders they name (their app builds are of an older key rule or not in '
+                'this repository)' if held else '')
+             + (f', {len(old)} only from apps of an older shader key rule (set aside, not merged)' if old else '')
+             + (f', {len(older)} from app builds not in this repository, of shaders its list named under the older key '
+                'rule (set aside, not merged)' if older else '')
+             + (f', {len(unknown)} from app builds not in this repository, of shaders no game here holds '
+                '(set aside)' if unknown else ''))
+    ids = [row['id'] for row in pending if id(row) in taken and row['body'] not in left]
+    aside = {row['id']: left[row['body']] for row in pending if id(row) in taken and row['body'] in left}
+    aside |= {row['id']: OLD_RULE for row in old + older} | {row['id']: UNRECOGNIZED for row in unknown}
+    return label + '; ' + ('; '.join(reports) or 'nothing'), ids, aside
 
 
 def merge_inbox(base, token, lists, keys, seeds):
-    """The inbox's rows of every game here: [(report line, game, ids of the rows taken)]. A row left where it is (outside a
-    full seed and no game's) is not taken, so it stays in the inbox; a game whose export failed takes none."""
+    """The inbox's rows of every game here: [(report line, game, ids of the rows merged, {id of a row set aside: why})].
+    Only what changes is returned: a row an earlier merge set aside for the same reason is not set aside again. An inbox
+    that cannot set rows aside (its rows have no aside) is not asked to: its mark would take them for merged. A game whose
+    export failed takes none."""
     done = []
     # games without seeds first: what they merge names their shaders for the rows the other games' apps sent
     for game in sorted(GAMES, key=lambda g: (g in SEED_GAMES, g)):
         try:
             pending = inbox_pending(base, token, game)
         except (OSError, ValueError) as error:
-            done.append((f'inbox {game}: {error}', game, []))
+            done.append((f'inbox {game}: {error}', game, [], {}))
             continue
-        old, unknown = [], []
-        if game in NS2_VERSIONS.values():   # rows of apps with other shader keys (nvn_ctl.h NVN2_KEY_RULE) never merge
-            pending, old, unknown = split_by_key_rule(pending, key_rule_commit())
-        if not pending and not old and not unknown:
+        if not pending:
             continue
-        players = max((r['players'] for r in pending), default=0)
-        label = (f"inbox {game}: {len(pending)} rows (most-sent row from {players} installs)"
-                 + (f', {len(old)} only from apps of an older shader key rule (marked done, not merged)' if old else '')
-                 + (f', {len(unknown)} from app builds not in this repository (left in the inbox)' if unknown else ''))
-        line, left = merge_text(label, ''.join(r['body'] + '\n' for r in pending), game, lists, keys, seeds)
-        done.append((line, game, [r['id'] for r in pending if r['body'] not in left] + [r['id'] for r in old]))
+        if game in NS2_VERSIONS.values():   # their keys follow a named rule: by what a row names, then by its app's build
+            line, ids, aside = merge_switch_2(game, pending, lists, keys, seeds)
+        else:
+            players = max(r['players'] for r in pending)
+            line, left = merge_text(f"inbox {game}: {len(pending)} rows (most-sent row from {players} installs)",
+                                    ''.join(r['body'] + '\n' for r in pending), game, lists, keys, seeds)
+            ids = [r['id'] for r in pending if r['body'] not in left]
+            aside = {r['id']: OLD_RULE if left[r['body']] == UNRECOGNIZED and of_a_foreign_rule(game, r) else left[r['body']]
+                     for r in pending if r['body'] in left}
+            foreign = sum(1 for why in aside.values() if why == OLD_RULE)
+            if foreign:
+                line += f"; {foreign} of them from builds that keyed {game}'s shaders by another game's rule (old key rule)"
+        before = {r['id']: r.get('aside') for r in pending}
+        aside = {i: why for i, why in aside.items() if before[i] != why}
+        if aside and any('aside' not in r for r in pending):
+            line += f'; the inbox cannot set rows aside yet (deploy the site): {len(aside)} rows stay waiting'
+            aside = {}
+        done.append((line, game, ids, aside))
+    return done
+
+
+def mark_inbox(base, token, inbox, ref):
+    """Tell the inbox what a merge did: the rows merged (done, with the merge's commit) and the rows set aside, one call
+    per reason."""
+    for _, game, ids, aside in inbox:
+        calls = [({}, ids)] + [({'aside': why}, [i for i, w in aside.items() if w == why]) for why in sorted(set(aside.values()))]
+        for extra, chosen in calls:
+            for start in range(0, len(chosen), 50000):
+                data = inbox_call(base, token, '/v1/mark', {'game': game, 'ids': chosen[start:start + 50000], 'ref': ref, **extra})
+                what = f"set aside ({extra['aside']}, {ref})" if extra else f'marked done ({ref})'
+                print(f"inbox {game}: {data['marked']} rows {what}")
+
+
+def file_game(text, keys):
+    """The game whose keys hold the most of a contribution text's shaders (its V rows and pipelines), or None when no game
+    holds any or two hold as many: the default a file without its game takes (rows still go by owner)."""
+    shaders = {s for _, item in contribution_items(text)[0] for s in item_shaders(item)}
+    held = sorted(((sum(1 for s in shaders if s in k), g) for g, k in keys.items()), reverse=True)
+    if not held or not held[0][0] or (len(held) > 1 and held[1][0] == held[0][0]):
+        return None
+    return held[0][1]
+
+
+def merge_files(specs, lists, keys, seeds):
+    """Contribution files at hand (--file <game>=<path>, <game> auto: file_game): [report line]."""
+    done = []
+    for spec in specs:
+        game, _, path = spec.partition('=')
+        text = Path(path).read_text(errors='replace')
+        named = file_game(text, keys) if game == 'auto' else game
+        if named not in GAMES:
+            done.append(f'file {Path(path).name}: no game ({game}): left out')
+            continue
+        line, _ = merge_text(f'file {Path(path).name} ({named}{", by its shaders" if game == "auto" else ""})', text,
+                             named, lists, keys, seeds)
+        done.append(line)
     return done
 
 
@@ -432,9 +659,11 @@ def main():
     ap.add_argument('--seed', action='append', default=[], help='a prepared seed (build/shader-seed/<version>): its '
                     'shader keys, and its built-in variants drop default rows; one for each game version collected')
     ap.add_argument('--keys', action='append', default=[], help='<game>=<file>: more shader keys of a game (a JSON list)')
+    ap.add_argument('--file', action='append', default=[], metavar='GAME=PATH',
+                    help='a contribution file at hand (an issue\'s attachment); GAME auto: by its shaders')
     ap.add_argument('--apply', action='store_true', help='write the merged rows to the lists')
-    ap.add_argument('--mark-inbox', metavar='REF', help='with --apply: tell the inbox the merged rows are done, naming the '
-                    'merge (the commit of the lists)')
+    ap.add_argument('--mark-inbox', metavar='REF', help='with --apply: tell the inbox the merged rows are done and which '
+                    'it set aside, naming the merge (the commit of the lists)')
     args = ap.parse_args()
     token = os.environ.get('SHADER_INBOX_TOKEN', '')
     if not args.inbox or not token:
@@ -476,7 +705,9 @@ def main():
         if line:
             print(line)
     inbox = merge_inbox(args.inbox, token, lists, keys, seeds)
-    for line, _, _ in inbox:
+    for line, *_ in inbox:
+        print(line)
+    for line in merge_files(args.file, lists, keys, seeds):
         print(line)
     for game, s in lists.items():   # a later source may bring the bind state an earlier one's warm rows name (OoT's own merge)
         took = s.retry_refused() if hasattr(s, 'retry_refused') else 0
@@ -497,11 +728,8 @@ def main():
         if state(s) != unchanged[game]:
             save_list(game, s)
             print(f'written: {GAMES[game]}')
-    for _, game, ids in inbox if args.mark_inbox else []:
-        for start in range(0, len(ids), 50000):
-            data = inbox_call(args.inbox, token, '/v1/mark',
-                              {'game': game, 'ids': ids[start:start + 50000], 'ref': args.mark_inbox})
-            print(f"inbox {game}: {data['marked']} rows marked done ({args.mark_inbox})")
+    if args.mark_inbox:
+        mark_inbox(args.inbox, token, inbox, args.mark_inbox)
 
 
 if __name__ == '__main__':

@@ -69,7 +69,7 @@ typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval, active; N
 FITS(win_builder_t, NVNwindowBuilder);
 // avail[i]：交换链第 i 张可再次获取的时刻（ns，单调时钟）= 它的显示时刻 + 一个出图周期；pace：本窗口的出图节拍器目标时刻
 // avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
-typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, active, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4]; } win_t;   // ticket[i]：第 i 张最近一次出图的票号 | ticket[i]: ticket of the most recent present of image i
+typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, active, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4]; int32_t follow; } win_t;   // ticket[i]：第 i 张最近一次出图的票号 | ticket[i]: ticket of the most recent present of image i
 FITS(win_t, NVNwindow);
 
 // Command records live in host memory; finished copies are owned by guest control memory.
@@ -174,7 +174,7 @@ static inline int rt_dup_of(const p_set_rt *r, int i) {
 /* "ashot <path>" requests (end of nvn_mtl.m), taken at the game's present call with the screenshot queue lock held */
 void botw_ashot_poll(const void *t, long cur);
 #define BOTW_ASHOT_POLL(t, cur) botw_ashot_poll((t), (cur));
-/* Uncapped pacing ignores the game's present interval 2 by default (user 2026-10-19: "放开到120帧"; 2026-10-22: 120 by default, 2026-10-28: 144, up to 240 with TOTK_UNCAPPED_HZ); the
+/* Uncapped pacing ignores the game's present interval 2 by default (user 2026-10-19: "放开到120帧"; 2026-10-22: 120 by default, 2026-10-28: 144, 2026-12-02: 165, up to 240 with TOTK_UNCAPPED_HZ); the
    real-time frame step keeps the game's speed (botw.md). TOTK_UNCAPPED_INTERVAL=0 keeps the interval where a clock
    divides it (TOTK_UNCAPPED_HZ, or the display rate on a phone). */
 #define UNCAPPED_INTERVAL_FROM_ENV(e) ((e) ? atoi(e) != 0 : 1)
@@ -353,7 +353,11 @@ void botw_ashot_poll(const void *t, long cur);   /* OOT (2026-11-09): "ashot" / 
 #else
 #define BOTW_ASHOT_POLL(t, cur)
 #endif
+#ifdef GAME_OOT   /* its tracker splits ranges too (NVN_DIRTY_SPLIT, nvn_dirty.c): the same reason as Breath of the Wild's */
+#define BOTW_REUP_TRACKED(pk, t) (pk)->tracked = nvn_dirty_tracked((t)->mem, (t)->L.size);
+#else
 #define BOTW_REUP_TRACKED(pk, t)
+#endif
 #define BOTW_PKG_FIELDS
 #define BOTW_WB_LANDED(t)
 #define BOTW_PKG_WB_SEEN(pk)
@@ -362,6 +366,39 @@ void botw_ashot_poll(const void *t, long cur);   /* OOT (2026-11-09): "ashot" / 
 #define BOTW_PKG_WB_STALE(pk, t, clean)
 #define BOTW_PKG_RENDER_ALIAS(pk, t)
 #define BOTW_ATTACH_TEX_U(t) tex_mtl(t)
+#endif
+/* Sharp UI art (ui_pack.h, included at the end of nvn_mtl.m): a texture pack's larger copy of a UI texture is the sampling
+   base of the texture-pool slots that view it whole (tex_by_id); harvest mode writes the UI textures into a folder. On
+   for a Mac build of a Switch 1 game (Switch 2 games and iOS: off); -DMNG_UI_PACK=0 turns it off. g_ui_pack: -1 not yet
+   set up (the first upload does it), 0 off. */
+#ifndef MNG_UI_PACK
+#include <TargetConditionals.h>
+#if !defined(GAME_NS2) && !TARGET_OS_IPHONE
+#define MNG_UI_PACK 1
+#else
+#define MNG_UI_PACK 0
+#endif
+#endif
+#if MNG_UI_PACK
+extern int g_ui_pack;
+void ui_pack_uploaded(void *pk, const tex_t *t);
+void *ui_pack_pick(void *rp, void *base);
+void ui_pack_harvest(const char *fs_key, const tex_t *t);
+#define UI_PACK_PKG_FIELDS id tp_rep; uint8_t *tp_px; uint32_t tp_pw, tp_ph; uint64_t tp_ser, tp_hash, tp_gen, tp_pgen, tp_hv; int tp_cls;
+#define UI_PACK_UPLOADED(pk, t) if (g_ui_pack) ui_pack_uploaded((__bridge void *)(pk), (t));
+#define UI_PACK_BASE(rp, b) if (g_ui_pack > 0) (b) = (__bridge id<MTLTexture>)ui_pack_pick((rp), (__bridge void *)(b));
+#define UI_PACK_VIEW(rp, r, b) if (g_ui_pack > 0) { void *tp_ = ui_pack_pick((rp), (__bridge void *)(b)); if (tp_ != (__bridge void *)(b)) { (b) = (__bridge id<MTLTexture>)tp_; (r).v.set_format = 0; } }
+#define UI_PACK_HARVEST(t, fs, tt) if ((t) && g_ui_pack > 0) ui_pack_harvest((fs), (tt));
+#define UI_PACK_OWNED(pk) if (g_ui_pack > 0 && (pk)->tp_rep) ser_bump_locked((pk)->tp_ser);
+#define UI_PACK_FREE() if (tp_rep) res_remove(tp_rep); free(tp_px);
+#else
+#define UI_PACK_PKG_FIELDS
+#define UI_PACK_UPLOADED(pk, t)
+#define UI_PACK_BASE(rp, b)
+#define UI_PACK_VIEW(rp, r, b)
+#define UI_PACK_HARVEST(t, fs, tt)
+#define UI_PACK_OWNED(pk)
+#define UI_PACK_FREE()
 #endif
 /* Key 5 (MetalFX temporal anti-aliasing, totk_taa.m): the compose draw that samples the linear HDR scene at fragment
    texture slot 0 before tone mapping. TOTK: 0ac9a549 (tone mapping and bloom). Breath of the Wild 1.9.0: f7ee6fe1 (two
@@ -427,6 +464,7 @@ void mtl_stats(uint64_t *passes, uint64_t *draws);
 void mtl_args_stats(uint64_t *enc, uint64_t *reuse);
 void mtl_use_stats(uint64_t *call, uint64_t *skip);
 uint64_t mtl_ds_omit(void);   // 前瞻证明不用深度模板、未挂深度附件的通道累计数 | Cumulative number of passes with no depth attachment because the lookahead proved depth-stencil unused
+uint64_t mtl_shader_scan_ns_take(void);   // take and zero: ns shader loads spent scanning their MSL text (@scan_ms)
 uint64_t mtl_drawable_ns_take(void);   // 取走并清零：出图里等 nextDrawable 的累计 ns   // useResource 实发 / 同编码器去重跳过累计次数   // 参数缓冲新编 / 复用累计次数 | Take and zero: cumulative ns spent waiting for nextDrawable in present   // Cumulative useResource calls actually issued / skipped by same-encoder dedup   // Cumulative argument buffer new-encode / reuse counts
 void mtl_bw(uint64_t *load, uint64_t *store, uint64_t *full_rw_passes);   // 附件读入 / 写出累计字节、全量读写通道累计数 | Cumulative attachment load / store bytes, cumulative number of full load-store passes
 uint64_t mtl_udc_saved_bytes(void);                                      // DM_NVN_UNWRITTEN_DC 实际省下的写回字节 | Write-back bytes actually saved by DM_NVN_UNWRITTEN_DC
@@ -436,6 +474,8 @@ int mtl_link_active(void);
 /* frame_ticks: 60 Hz ticks one game frame occupies (the game's present interval; 1 in display mode). */
 int mtl_link_wait_tick(uint64_t timeout_ns, unsigned frame_ticks);
 double mtl_presented_time(uint64_t n);
+int mtl_present_diag(uint64_t n, double *t_in, double *tick, double *target, double *blit_end, int *merged);   // the display link's pacing of present n (DM_NVN_TSV @pq_*)
+void mtl_link_paced_ticks(unsigned n);   // the frame being made was paced on n display-link ticks (0: not by the link); n >= 2 holds its picture for its whole-refresh period (#2389)
    // 第 n 次出图（从 1 计）的实际呈现时刻（秒）；0 = 未就绪，−1 = 被丢弃
    // Actual presentation time (seconds) of the n-th present (counted from 1); 0 = not ready, −1 = dropped
 // 贴图释放（Finalize 时）
